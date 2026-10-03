@@ -45,6 +45,11 @@ function AuthReadyGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (isInitialized) {
       setReady(true);
+    } else {
+      // 防御性兜底：如果 init() 超过 3s 还没完成（例如 /api/auth/me 挂起），
+      // 不要让用户永久白屏 — 强制渲染 children 让 nav-bar 出现。
+      const t = setTimeout(() => setReady(true), 3000);
+      return () => clearTimeout(t);
     }
   }, [isInitialized]);
 

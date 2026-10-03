@@ -336,16 +336,12 @@ export function UserMenu() {
 
                   {/* Menu Items */}
                   <div className="py-1">
+                    {user.role === 'ADMIN' && (
+                      <AdminMenuItem icon={ShieldCheck} label="管理后台" href="/admin" onClick={() => setIsOpen(false)} />
+                    )}
                     <MenuItem icon={History} label="历史对话" href="/conversations" onClick={() => setIsOpen(false)} />
                     <MenuItem icon={Bookmark} label="收藏人物" href="/bookmarks" onClick={() => setIsOpen(false)} />
                     <MenuItem icon={Settings} label="账号设置" href="/settings" onClick={() => setIsOpen(false)} />
-
-                    {user.role === 'ADMIN' && (
-                      <>
-                        <div className="h-px bg-border-subtle my-1" />
-                        <MenuItem icon={ShieldCheck} label="管理后台" href="/admin" onClick={() => setIsOpen(false)} />
-                      </>
-                    )}
 
                     <div className="h-px bg-border-subtle my-1" />
 
@@ -491,6 +487,33 @@ function MenuItem({
       <Icon className="w-4 h-4" />
       {label}
     </button>
+  );
+}
+
+/**
+ * Admin 专用菜单项 — 紫色高亮，顶部置顶，避免被折叠到 dropdown 底部
+ */
+function AdminMenuItem({
+  icon: Icon,
+  label,
+  href,
+  onClick,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
+  href: string;
+  onClick?: () => void;
+}) {
+  const handleClick = () => { onClick?.(); };
+  return (
+    <Link
+      href={href}
+      onClick={handleClick}
+      className="w-full flex items-center gap-3 px-4 py-2.5 text-sm font-medium text-prism-purple hover:text-white bg-prism-purple/10 hover:bg-prism-purple/20 border-y border-prism-purple/20 transition-colors"
+    >
+      <Icon className="w-4 h-4" />
+      {label}
+    </Link>
   );
 }
 

@@ -96,6 +96,7 @@ export function NavBar() {
             <Brain className="w-3.5 h-3.5" />
             中医助手
           </Link>
+          <AdminQuickLink />
           <Link
             href="/app"
             className="text-sm bg-prism-gradient text-white px-4 py-1.5 rounded-lg hover:opacity-90 transition-opacity"
@@ -283,6 +284,25 @@ function MobileLink({
     >
       <Icon className="w-4 h-4" />
       {label}
+    </Link>
+  );
+}
+
+/**
+ * Admin 快捷入口 — 桌面端 nav-bar 顶部固定显示，避免藏在 dropdown 里
+ * admin user 登录后立刻可见，点击直达 /admin
+ */
+function AdminQuickLink() {
+  const { user } = useAuthStore();
+  if (!user || user.role !== 'ADMIN') return null;
+  return (
+    <Link
+      href="/admin"
+      className="text-sm text-prism-purple hover:text-prism-blue flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-prism-purple/10 hover:bg-prism-purple/20 transition-all border border-prism-purple/20 hover:border-prism-purple/40"
+      title="管理后台"
+    >
+      <ShieldCheck className="w-3.5 h-3.5" />
+      管理后台
     </Link>
   );
 }
