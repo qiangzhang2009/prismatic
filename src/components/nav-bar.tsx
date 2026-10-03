@@ -49,7 +49,7 @@ export function NavBar() {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   return (
-    <nav className="z-50 glass border-b border-border-subtle">
+    <nav className="z-50 sticky top-0 glass border-b border-border-subtle">
       <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between">
         {/* Logo */}
         <Link href="/" className="flex items-center gap-3">
