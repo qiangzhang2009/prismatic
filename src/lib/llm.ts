@@ -25,6 +25,11 @@ export interface LLMOptions {
   maxTokens?: number;
   topP?: number;
   stream?: boolean;
+  /**
+   * DeepSeek 混合推理开关。'disabled' 会让 API 跳过 reasoning，
+   * 使 max_tokens 全部用于正文 content，避免 reasoning 吃满预算导致 content 为空。
+   */
+  thinking?: 'enabled' | 'disabled';
 }
 
 export interface LLMProvider {
@@ -306,6 +311,12 @@ export class DeepSeekProvider implements LLMProvider {
           temperature: options.temperature ?? 0.7,
           max_tokens: options.maxTokens ?? 2048,
           top_p: options.topP,
+          // 关键：DeepSeek 混合推理模式下 reasoning 与 content 共享 max_tokens 预算。
+          // 若不关闭推理，reasoning 会吃满预算导致 content 返回空字符串。
+          // 默认关闭，除非调用方显式要求 'enabled'。
+          ...(options.thinking === 'enabled'
+            ? {}
+            : { thinking: { type: 'disabled' } }),
         }),
         signal: controller.signal,
       });
@@ -319,8 +330,22 @@ export class DeepSeekProvider implements LLMProvider {
 
       const data = await response.json();
 
+      const content = data.choices[0]?.message?.content ?? '';
+      const finishReason = data.choices[0]?.finish_reason;
+
+      // 空正文 = 模型输出被推理预算吃光。对可重试的错误直接抛出，
+      // 避免上层把空字符串当作有效内容持久化（历史上导致大量空辩论发言）。
+      if (!content.trim()) {
+        const err = new Error(
+          `[DeepSeekProvider] 返回空内容 (finish_reason=${finishReason ?? 'unknown'}, ` +
+            `completion_tokens=${data.usage?.completion_tokens ?? 'n/a'})`
+        );
+        (err as any).retryable = true;
+        throw err;
+      }
+
       return {
-        content: data.choices[0]?.message?.content ?? '',
+        content,
         usage: data.usage
           ? {
               promptTokens: data.usage.prompt_tokens,
@@ -328,7 +353,7 @@ export class DeepSeekProvider implements LLMProvider {
               totalTokens: data.usage.total_tokens,
             }
           : undefined,
-        finishReason: data.choices[0]?.finish_reason,
+        finishReason,
       };
     } catch (err) {
       clearTimeout(timeout);

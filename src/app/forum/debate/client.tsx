@@ -137,7 +137,13 @@ function TurnCard({ turn, persona, onQuote, onMention }: {
         </div>
       </div>
       <div className={cn('text-sm leading-relaxed', isModerator ? 'text-purple-200' : 'text-gray-200')}>
-        {turn.content}
+        {turn.content?.trim() ? (
+          turn.content
+        ) : (
+          <span className="text-gray-500 italic">
+            （本条发言内容缺失，正在修复中）
+          </span>
+        )}
       </div>
       {!isModerator && persona?.taglineZh && (
         <div className="mt-3 pt-3 border-t border-white/5 text-xs text-gray-500 italic">

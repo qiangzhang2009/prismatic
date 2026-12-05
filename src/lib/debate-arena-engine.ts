@@ -272,9 +272,20 @@ export async function recordDebateTurn(
     return 0;
   }
 
+  // ── 空正文守卫 ─────────────────────────────────────────────────────────────
+  // 空发言会让页面渲染出「只有角色名、没有正文」的空白卡片（历史线上事故）。
+  // 在写入层拦截，确保任何路径都无法把空内容落库。
+  const trimmedContent = (content ?? '').trim();
+  if (!trimmedContent) {
+    console.error(
+      `[Debate Arena] Refusing to persist empty turn content for debate #${debateId} (speaker=${speakerId}, round=${round}).`,
+    );
+    return 0;
+  }
+
   const rows = await safeQuery((s) => s`
     INSERT INTO prismatic_forum_debate_turns (debate_id, round, speaker_id, content, tone, reaction_to_id)
-    VALUES (${debateId}, ${round}, ${speakerId}, ${content}, ${tone}, ${reactionToId ?? null})
+    VALUES (${debateId}, ${round}, ${speakerId}, ${trimmedContent}, ${tone}, ${reactionToId ?? null})
     RETURNING id
   `);
   return (Array.isArray(rows) ? rows : [])[0]?.id ?? 0;
@@ -476,6 +487,52 @@ export async function submitTopicSuggestion(
 
 // ─── LLM Debate Generation ─────────────────────────────────────────────────────
 
+/**
+ * 调用 LLM 并保证返回非空正文。
+ *
+ * 背景：DeepSeek 混合推理模式下 reasoning 与 content 共享 max_tokens 预算，
+ * reasoning 吃满预算时 content 会返回空字符串。历史上这导致大量辩论发言
+ * 被持久化为空内容，页面上呈现为「只有角色名、没有正文」的空白卡片。
+ *
+ * 策略：空内容 → 指数退避重试 → 仍失败则抛出，绝不把空串当作有效发言写入。
+ */
+async function chatWithNonEmptyContent(
+  llm: ReturnType<typeof createLLMProvider>,
+  options: Parameters<ReturnType<typeof createLLMProvider>['chat']>[0],
+  maxAttempts = 3
+): Promise<{ content: string; finishReason?: string }> {
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const result = await llm.chat(options);
+      const content = (result.content ?? '').trim();
+
+      if (content) {
+        return { content: result.content, finishReason: result.finishReason };
+      }
+
+      lastError = new Error(
+        `[debate] LLM 返回空内容 (attempt ${attempt}/${maxAttempts}, finish_reason=${result.finishReason ?? 'unknown'})`
+      );
+      console.warn(lastError.message);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      console.warn(
+        `[debate] LLM 调用失败 (attempt ${attempt}/${maxAttempts}):`,
+        lastError.message
+      );
+    }
+
+    if (attempt < maxAttempts) {
+      // 退避 800ms / 1600ms，让服务端推理状态恢复
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
+  }
+
+  throw lastError ?? new Error('[debate] LLM 调用失败且无有效内容');
+}
+
 async function generateRound(
   llm: ReturnType<typeof createLLMProvider>,
   model: string,
@@ -490,7 +547,7 @@ async function generateRound(
       .map((p) => `【${p.nameZh}】${p.identityPrompt}（擅长：${(p.strengths ?? []).slice(0, 2).map((s: any) => typeof s === 'string' ? s : (s.textZh || s.text || s.description || '')).join('、')}）`)
       .join('\n');
 
-    const result = await llm.chat({
+    const result = await chatWithNonEmptyContent(llm, {
       model,
       messages: [
         {
@@ -523,6 +580,8 @@ async function generateRound(
     while ((match = speakerRegex.exec(content)) !== null) {
       const name = match[1].trim();
       const text = match[2].trim();
+      // 跳过空正文（历史 bug：模型只输出角色名，正则的 .+ 匹配不到内容）
+      if (!text) continue;
       const speaker = speakers.find(
         (p) => p.nameZh.includes(name) || name.includes(p.nameZh)
       ) ?? speakers[turns.length % speakers.length];
@@ -535,15 +594,45 @@ async function generateRound(
       });
     }
 
-    // Fallback if parsing fails
+    // Fallback: 解析失败时按行切分，把整段正文按说话人分配。
+    // 关键：绝不能写入空内容——空发言会让页面出现「只有名字没有正文」的卡片。
     if (turns.length === 0) {
-      for (const speaker of speakers) {
-        turns.push({
-          speakerId: speaker.id,
-          speakerName: speaker.nameZh,
-          content: content.slice(0, 100),
-          tone: 'opening',
-        });
+      const body = content
+        .replace(/【立场分配】[:：]?[\s\S]*$/, '')
+        .trim();
+
+      if (body) {
+        const chunks = body
+          .split(/\n{2,}/)
+          .map((c) => c.trim())
+          .filter(Boolean);
+
+        if (chunks.length >= speakers.length) {
+          // 按顺序一一对应每位说话人
+          speakers.forEach((speaker, i) => {
+            turns.push({
+              speakerId: speaker.id,
+              speakerName: speaker.nameZh,
+              content: chunks[i].slice(0, 300),
+              tone: 'opening',
+            });
+          });
+        } else {
+          // 段落数不足：整体作为首人发言，其余给出明确占位说明而非空白
+          speakers.forEach((speaker, i) => {
+            turns.push({
+              speakerId: speaker.id,
+              speakerName: speaker.nameZh,
+              content:
+                i === 0
+                  ? body.slice(0, 300)
+                  : `（${speaker.nameZh} 的开场陈述未能从模型输出中正确解析，请查看上一位发言人的完整论述。）`,
+              tone: 'opening',
+            });
+          });
+        }
+      } else {
+        throw new Error('[debate] 开场陈述解析后无任何有效正文');
       }
     }
 
@@ -584,7 +673,7 @@ ${priorTurns[priorTurns.length - 1]?.content ?? '(无)'}
 
 要求：80-120字以内，第一人称，要让对手感到压力。`;
 
-  const result = await llm.chat({
+  const result = await chatWithNonEmptyContent(llm, {
     model,
     messages: [
       {
@@ -618,7 +707,7 @@ async function generateClosingStatement(
     .map((t) => `[${t.speakerName}]: ${t.content}`)
     .join('\n\n');
 
-  const moderatorResult = await llm.chat({
+  const moderatorResult = await chatWithNonEmptyContent(llm, {
     model,
     messages: [
       {
