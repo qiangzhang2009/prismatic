@@ -251,6 +251,27 @@ export async function recordDebateTurn(
   tone: string,
   reactionToId?: number
 ): Promise<number> {
+  // ── 硬上限：一条辩论最多 12 个 turn ────────────────────────────────────────
+  //
+  // 正常辩论 = 6 turns（3 轮 × 2 人 + 开场 + 总结）。设定 12 作为安全上限，
+  // 即使上游的幂等守卫被绕过（例如并发竞态），也不会让一条辩论无限膨胀。
+  //
+  // 实测事故：重复触发导致 48 turns、跨 4.3 小时、重复消耗数十次 LLM 调用。
+  const MAX_TURNS_PER_DEBATE = 12;
+  const existing = await safeQuery((s) => s`
+    SELECT count(*)::int AS n FROM prismatic_forum_debate_turns WHERE debate_id = ${debateId}
+  `);
+  const currentCount = Array.isArray(existing) && existing.length > 0
+    ? Number((existing[0] as any).n ?? 0)
+    : 0;
+
+  if (currentCount >= MAX_TURNS_PER_DEBATE) {
+    console.error(
+      `[Debate Arena] Turn cap reached for debate #${debateId} (${currentCount}/${MAX_TURNS_PER_DEBATE}) — refusing to append more.`,
+    );
+    return 0;
+  }
+
   const rows = await safeQuery((s) => s`
     INSERT INTO prismatic_forum_debate_turns (debate_id, round, speaker_id, content, tone, reaction_to_id)
     VALUES (${debateId}, ${round}, ${speakerId}, ${content}, ${tone}, ${reactionToId ?? null})
@@ -644,6 +665,37 @@ export async function runDailyDebate(
   customParticipantIds?: string[]
 ): Promise<{ success: boolean; debateId?: number; topic?: string; error?: string }> {
   try {
+    // ── 幂等守卫：当日辩论已完成则直接返回，绝不重跑 ──────────────────────────
+    //
+    // 背景：`createDebate()` 在当日已有辩论时会**复用同一行 id**（而不是新建），
+    // 但 `runDailyDebate` 仍会从头再跑一遍完整流程 —— 于是把 6 个新 turn
+    // 追加到同一条辩论上，并重复消耗约 7 次真实 LLM 调用。
+    //
+    // 实测：正常辩论 = 6 turns / 15 秒；被重复触发后 = 48 turns / 跨 4.3 小时，
+    // 且其中 42 个 turn 是「迟到的」（每次 Vercel 10s 超时被 kill 后重跑）。
+    //
+    // 任何未授权或重复的触发都会放大这个损失，所以必须在入口处拦截。
+    const today = toLocalDateString();
+    const existingToday = await safeQuery((s) => s`
+      SELECT id, status, topic FROM prismatic_forum_debates WHERE date = ${today} LIMIT 1
+    `);
+    if (Array.isArray(existingToday) && existingToday.length > 0) {
+      const row = existingToday[0] as any;
+      if (row.status === 'completed') {
+        console.log(
+          `[Debate Arena] Today's debate #${row.id} already completed — skipping re-run.`,
+        );
+        return { success: true, debateId: row.id, topic: row.topic };
+      }
+      if (row.status === 'running') {
+        console.log(
+          `[Debate Arena] Today's debate #${row.id} is still running — skipping re-run.`,
+        );
+        return { success: true, debateId: row.id, topic: row.topic };
+      }
+      // status === 'scheduled' → 允许继续（这是正常的首次执行路径）
+    }
+
     // 获取自定义配置
     const customConfig = await getCustomDebateConfig();
 
