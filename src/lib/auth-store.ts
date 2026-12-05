@@ -50,35 +50,52 @@ interface AuthState {
   canUsePro: () => boolean;
 }
 
+/**
+ * 进行中的 init() promise —— 用于并发去重。
+ * 模块级变量，刻意不放进 store state（不需要触发订阅更新）。
+ */
+let initPromise: Promise<void> | null = null;
+
 export const useAuthStore = create<AuthState>()((set, get) => ({
   user: null,
   isLoading: false,
   isInitialized: false,
 
   init: async () => {
-    const currentUser = get().user;
-    console.log('[auth] init: currentUser', currentUser ? `id=${currentUser.id} dailyCredits=${currentUser.dailyCredits}` : 'null');
-    set({ isLoading: true });
-    try {
-      // Use /api/auth/me instead of /api/user/me because they may return different values
-      // /api/auth/me returns correct dailyCredits from database
-      const res = await fetch('/api/auth/me', { credentials: 'include' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const newUser = data.user || null;
-      console.log('[auth] init: server returned user', newUser ? `id=${newUser.id} dailyCredits=${newUser.dailyCredits} credits=${newUser.credits}` : 'null');
-      
-      // Always update with server data - server is authoritative
-      set({ user: newUser, isLoading: false, isInitialized: true });
-      console.log('[auth] init: UPDATED user, isInitialized=true');
-      
-      if (!newUser && !currentUser) {
-        console.warn('[auth] init: /api/auth/me returned null user');
+    // 并发去重：React 重新渲染会让 AuthInitializer 的 effect 多次触发 init()，
+    // 导致同一个 /api/auth/me 请求被重复发起。复用进行中的 promise 即可。
+    if (initPromise) return initPromise;
+
+    initPromise = (async () => {
+      const currentUser = get().user;
+      console.log('[auth] init: currentUser', currentUser ? `id=${currentUser.id} dailyCredits=${currentUser.dailyCredits}` : 'null');
+      set({ isLoading: true });
+      try {
+        // Use /api/auth/me instead of /api/user/me because they may return different values
+        // /api/auth/me returns correct dailyCredits from database
+        const res = await fetch('/api/auth/me', { credentials: 'include' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const newUser = data.user || null;
+        console.log('[auth] init: server returned user', newUser ? `id=${newUser.id} dailyCredits=${newUser.dailyCredits} credits=${newUser.credits}` : 'null');
+
+        // Always update with server data - server is authoritative
+        set({ user: newUser, isLoading: false, isInitialized: true });
+        console.log('[auth] init: UPDATED user, isInitialized=true');
+
+        if (!newUser && !currentUser) {
+          console.warn('[auth] init: /api/auth/me returned null user');
+        }
+      } catch (err) {
+        console.error('[auth] init: failed to fetch user', err);
+        set({ isLoading: false, isInitialized: true });
+      } finally {
+        // 无论成功失败都释放锁，允许后续 refresh/重新登录再次 init
+        initPromise = null;
       }
-    } catch (err) {
-      console.error('[auth] init: failed to fetch user', err);
-      set({ isLoading: false, isInitialized: true });
-    }
+    })();
+
+    return initPromise;
   },
 
   login: async (email: string, password: string) => {
