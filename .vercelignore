@@ -1,32 +1,48 @@
 # Vercel build: only upload what the app needs
-node_modules/
-.next/
-.vercel/
-.gstack/
-.specstory/
-.cursor/
-.playwright-mcp/
-.venv-ocr/
-.venv/
-venv/
-tmp_ocr/
---source/
-screenshots/
-migrations/
-docs/
-research/
-corpus/
-data/
-public/spark/
-newsnow-local/
-pointcloud-dialogue/
-scripts/
-# Keep only essential public assets
-public/dist/
-# Build artifacts
+#
+# IMPORTANT: directory patterns are anchored to the repository root with a
+# leading slash. An unanchored pattern such as `corpus/` also matches
+# directories at ANY depth — including `src/lib/zero/corpus/`, which holds
+# real source code (loader.ts / analyzer.ts). Excluding those made the
+# production build fail with "Cannot find module './corpus/loader'".
+
+# Build / tooling metadata
+/.vercel/
+/.next/
+/.gstack/
+/.specstory/
+/.cursor/
+/.playwright-mcp/
+/.venv-ocr/
+/.venv/
+/venv/
+/tmp_ocr/
+/--source/
+/screenshots/
+/coverage/
+/.turbo/
+
+# Documentation and local tooling
+/docs/
+/research/
+/reports/
+/skills/
+/scrapers/
+/scripts/
+/migrations/
+/newsnow-local/
+/pointcloud-dialogue/
+
+# Large local data trees (repo root only — see note above)
+/corpus/
+/data/
+
+# Local files
+/public/spark/
+/public/dist/
+*.md
 *.tsbuildinfo
 next-env.d.ts
-coverage/
-.turbo/
 *.log
 .DS_Store
+.env.production
