@@ -35,6 +35,23 @@
  */
 export const APP_TIMEZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
+/**
+ * Format an instant as its **local** calendar day (`YYYY-MM-DD`).
+ *
+ * `toISOString().slice(0, 10)` returns the *UTC* day. Between local midnight
+ * and 08:00 in Asia/Shanghai that is the **previous** day, which silently
+ * shifts every "today" query — guardian duty rows, schedules, daily stats —
+ * onto the wrong date.
+ *
+ * @param value The instant to format. Defaults to now.
+ */
+export function toLocalDateString(value: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
+  );
+}
+
 const NAIVE_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,6}))?$/;
 

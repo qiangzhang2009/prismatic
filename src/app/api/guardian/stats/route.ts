@@ -4,6 +4,7 @@
  */
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 export async function GET() {
   try {
@@ -19,7 +20,7 @@ export async function GET() {
 
     if (duties.length === 0) {
       return NextResponse.json({
-        date: today.toISOString().slice(0, 10),
+        date: toLocalDateString(today),
         guardians: [],
         message: '今日值班安排中...',
       });
@@ -33,7 +34,7 @@ export async function GET() {
     }));
 
     return NextResponse.json({
-      date: today.toISOString().slice(0, 10),
+      date: toLocalDateString(today),
       guardians,
       summary: {
         total: guardians.length,
@@ -46,7 +47,7 @@ export async function GET() {
     console.error('[Guardian Stats] Error:', error);
     // Graceful degradation
     return NextResponse.json({
-      date: new Date().toISOString().slice(0, 10),
+      date: toLocalDateString(),
       guardians: [],
       summary: { total: 0, completed: 0, pending: 0, inProgress: 0 },
     });

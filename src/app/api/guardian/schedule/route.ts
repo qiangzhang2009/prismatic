@@ -5,6 +5,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { neon } from '@/lib/db-pool';
 import { PERSONA_LIST_LIGHT } from '@/lib/persona-list-light';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -25,8 +26,8 @@ export async function GET(req: NextRequest) {
     const rows = await sql`
       SELECT date, slot, persona_id, shift_theme
       FROM prismatic_guardian_schedule
-      WHERE date >= ${today.toISOString().slice(0, 10)}
-        AND date < ${endDate.toISOString().slice(0, 10)}
+      WHERE date >= ${toLocalDateString(today)}
+        AND date < ${toLocalDateString(endDate)}
       ORDER BY date ASC, slot ASC
     `;
 
@@ -39,7 +40,7 @@ export async function GET(req: NextRequest) {
     const schedule: Record<string, any[]> = {};
     for (const row of rows as any[]) {
       const date = row.date instanceof Date 
-        ? row.date.toISOString().slice(0, 10) 
+        ? toLocalDateString(row.date) 
         : String(row.date).slice(0, 10);
       
       if (!schedule[date]) schedule[date] = [];

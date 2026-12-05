@@ -7,6 +7,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { neon } from '@/lib/db-pool';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -94,7 +95,7 @@ function generateWeekSchedule(weekStart: Date): Array<{
   for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
     const date = new Date(weekStart);
     date.setDate(date.getDate() + dayOffset);
-    const dateStr = date.toISOString().slice(0, 10);
+    const dateStr = toLocalDateString(date);
 
     for (let slot = 1; slot <= 3; slot++) {
       const idx = (dayOffset * 3 + slot - 1) % shuffled.length;
@@ -173,7 +174,7 @@ export async function POST(req: NextRequest) {
       inserted,
       skipped,
       total,
-      generatedUntil: endDate.toISOString().slice(0, 10),
+      generatedUntil: toLocalDateString(endDate),
       timestamp: new Date().toISOString(),
     });
   } catch (error) {

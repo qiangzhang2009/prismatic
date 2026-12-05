@@ -21,6 +21,7 @@ import {
   isTCMInternationalPeriod,
   DAILY_LIMITS,
 } from '@/lib/constants';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 /** Create a fresh Neon handle per call to avoid stale pool connections in Vercel serverless. */
 function getSql(): NeonQueryFunction<false, false> {
@@ -207,7 +208,7 @@ export async function createDebate(
   participantIds: string[],
   topicSource: 'auto' | 'manual' | 'user_suggested' = 'auto'
 ): Promise<number> {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = toLocalDateString();
   const sql = getSql();
 
   // Use safeQuery to handle missing table gracefully
@@ -259,7 +260,7 @@ export async function recordDebateTurn(
 }
 
 export async function getDebateByDate(date?: string): Promise<DebateRecord | null> {
-  const targetDate = date ?? new Date().toISOString().slice(0, 10);
+  const targetDate = date ?? toLocalDateString();
 
   try {
     const rows = await safeQuery((sql) => sql`

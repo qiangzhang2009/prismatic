@@ -12,6 +12,7 @@
 import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { getPersonasByIds, PERSONAS } from '@/lib/personas';
 import { BANNED_PERSONAS } from '@/lib/banned-personas';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 /** Create a fresh Neon handle per call to avoid stale pool connections in Vercel serverless. */
 function getSql(): NeonQueryFunction<false, false> {
@@ -149,7 +150,7 @@ export async function ensureWeeklySchedule(weekStart: Date): Promise<void> {
       const entry = schedule[day * 3 + slot - 1];
       if (!entry) continue;
 
-      const dateStr = date.toISOString().slice(0, 10);
+      const dateStr = toLocalDateString(date);
       await sql`
         INSERT INTO prismatic_guardian_schedule (date, slot, persona_id, shift_theme)
         VALUES (${dateStr}, ${entry.slot}, ${entry.personaId}, ${entry.shiftTheme})
@@ -180,7 +181,7 @@ export async function getTodayGuardians(): Promise<Array<{
     return [];
   }
   const sql = getSql();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = toLocalDateString();
 
   // Ensure this week's schedule exists
   try {
@@ -313,7 +314,7 @@ export async function getScheduleRange(startDate: string, endDate: string): Prom
   // Group by date
   const byDate: Record<string, any> = {};
   for (const r of rows as any[]) {
-    const d = r.date instanceof Date ? r.date.toISOString().slice(0, 10) : String(r.date).slice(0, 10);
+    const d = r.date instanceof Date ? toLocalDateString(r.date) : String(r.date).slice(0, 10);
     if (!byDate[d]) {
       byDate[d] = { date: d, guardians: [] };
     }

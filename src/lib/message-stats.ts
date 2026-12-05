@@ -6,6 +6,7 @@
 import { getPool } from '@/lib/db-pool';
 import { prisma } from '@/lib/prisma';
 import type { SubscriptionPlan } from '@/lib/user-management';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 // The shared Prisma singleton is used for the admin stats queries so the
 // application holds a single connection pool instead of one per module.
@@ -141,7 +142,7 @@ export async function getUserMessageHistory(userId: string, days: number = 7): P
   // Group by date
   const dateMap: Record<string, number> = {};
   for (const m of messages) {
-    const key = m.createdAt.toISOString().slice(0, 10);
+    const key = toLocalDateString(m.createdAt);
     dateMap[key] = (dateMap[key] || 0) + 1;
   }
 
@@ -270,7 +271,7 @@ export async function getAllUsersUsage(days: number = 7): Promise<Record<string,
     if (isToday) result[uid].todayCount++;
     result[uid].weekCount++;
     if (!result[uid].lastActivity || m.createdAt > new Date(result[uid].lastActivity!)) {
-      result[uid].lastActivity = m.createdAt.toISOString().slice(0, 10);
+      result[uid].lastActivity = toLocalDateString(m.createdAt);
     }
   }
 
@@ -319,7 +320,7 @@ export async function getUserUsageDetail(userId: string, days: number = 7): Prom
 
   const dateMap: Record<string, number> = {};
   for (const m of weekMessages) {
-    const key = m.createdAt.toISOString().slice(0, 10);
+    const key = toLocalDateString(m.createdAt);
     dateMap[key] = (dateMap[key] || 0) + 1;
   }
 

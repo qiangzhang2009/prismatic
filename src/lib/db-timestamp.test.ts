@@ -3,6 +3,7 @@ import {
   formatDbTimestamp,
   parsePrismaTimestamp,
   toNaiveDbTimestamp,
+  toLocalDateString,
 } from './db-timestamp';
 
 /**
@@ -124,5 +125,42 @@ describe('toNaiveDbTimestamp', () => {
     const iso = formatDbTimestamp(naive)!;
     const recovered = toNaiveDbTimestamp(new Date(iso));
     expect(recovered).toBe(naive);
+  });
+});
+
+describe('toLocalDateString', () => {
+  it('returns the local calendar day, not the UTC one', () => {
+    // Built from local components so the expectation is timezone-independent.
+    const local = new Date(2026, 11, 5, 9, 30, 0);
+    expect(toLocalDateString(local)).toBe('2026-12-05');
+  });
+
+  it('keeps the day for an instant shortly after local midnight', () => {
+    // The bug this guards: `toISOString().slice(0, 10)` returns the *UTC*
+    // day, which is the previous day between local midnight and 08:00 in
+    // Asia/Shanghai — shifting every "today" query onto the wrong date.
+    //
+    // The assertion is timezone-independent: the helper must always agree
+    // with the local calendar day, and on a host ahead of UTC the UTC
+    // shortcut must visibly disagree.
+    const justAfterMidnight = new Date(2026, 11, 5, 0, 30, 0);
+    expect(toLocalDateString(justAfterMidnight)).toBe('2026-12-05');
+
+    // Only meaningful in timezones ahead of UTC (UTC offset < 0).
+    const offsetMinutes = -justAfterMidnight.getTimezoneOffset();
+    if (offsetMinutes > 0) {
+      expect(justAfterMidnight.toISOString().slice(0, 10)).not.toBe(
+        toLocalDateString(justAfterMidnight),
+      );
+    }
+  });
+
+  it('handles month and year boundaries', () => {
+    expect(toLocalDateString(new Date(2026, 0, 1, 12, 0, 0))).toBe('2026-01-01');
+    expect(toLocalDateString(new Date(2026, 11, 31, 23, 59, 0))).toBe('2026-12-31');
+  });
+
+  it('zero-pads month and day', () => {
+    expect(toLocalDateString(new Date(2026, 8, 7, 10, 0, 0))).toBe('2026-09-07');
   });
 });

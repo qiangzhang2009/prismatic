@@ -9,6 +9,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { neon } from '@/lib/db-pool';
 import { getPersonasByIds, PERSONAS } from '@/lib/personas';
 import { authenticateAdminRequest } from '@/lib/user-management';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 export const dynamic = 'force-dynamic';
 
@@ -62,14 +63,14 @@ export async function GET(req: NextRequest) {
   // 3. Test schedule generation
   try {
     const weekStart = getWeekStart(new Date());
-    results.week_start = weekStart.toISOString().slice(0, 10);
+    results.week_start = toLocalDateString(weekStart);
   } catch (e) {
     results.week_start = `ERROR: ${String(e)}`;
   }
 
   // 4. Test INSERT into prismatic_guardian_schedule
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toLocalDateString();
     await sql`
       INSERT INTO prismatic_guardian_schedule (date, slot, persona_id, shift_theme)
       VALUES (${today}, 1, 'socrates', '测试主题：今日思想')
@@ -82,7 +83,7 @@ export async function GET(req: NextRequest) {
 
   // 5. Test SELECT from prismatic_guardian_schedule
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toLocalDateString();
     const rows = await sql`
       SELECT gs.slot, gs.persona_id, gs.shift_theme
       FROM prismatic_guardian_schedule gs
@@ -106,9 +107,9 @@ export async function GET(req: NextRequest) {
   // 7. Test full getTodayGuardians flow (the actual function)
   try {
     await sql`SELECT 1 FROM prismatic_guardian_schedule LIMIT 1`;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toLocalDateString();
     const weekStart = getWeekStart(new Date());
-    results.full_flow_weekStart = weekStart.toISOString().slice(0, 10);
+    results.full_flow_weekStart = toLocalDateString(weekStart);
     results.full_flow_today = today;
 
     // Try the actual ensureWeeklySchedule + getTodayGuardians logic

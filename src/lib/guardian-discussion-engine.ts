@@ -18,6 +18,7 @@ import { createLLMProvider } from '@/lib/llm';
 import { COUNTRY_NAMES } from '@/lib/geo';
 import { nanoid } from 'nanoid';
 import { prisma } from '@/lib/prisma';
+import { toLocalDateString } from '@/lib/db-timestamp';
 
 // ─── SQL helpers ──────────────────────────────────────────────────────────────
 
@@ -107,7 +108,7 @@ async function createDiscussion(
   await requireTable('guardian_discussions');
 
   const sql = getSql();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = toLocalDateString();
 
   const existing = await sql`
     SELECT id FROM guardian_discussions WHERE DATE("startedAt") = ${today} LIMIT 1
