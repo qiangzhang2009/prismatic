@@ -9,18 +9,20 @@
 
 ## 零、执行摘要
 
-| 维度 | 风险等级 | 结论 |
-|------|---------|------|
+| 风险 | 等级 | 结论 |
+|------|------|------|
 | 数据溢出 / 存储 | 🟢 低 | 库逻辑大小 43.5 MB，占 1 GB 上限的 **4.4%**；日增约 2 条评论，触顶需数十年 |
 | 未授权触发 LLM（成本 + 数据） | 🔴 **高（已修复）** | 2 个端点存在 undefined 短路鉴权，可被任意未认证 POST 触发真实 LLM |
 | 辩论重复执行烧配额 | 🔴 **高（已修复）** | 无幂等守卫 + 无 maxDuration，实测单日产生 48 turns / 跨 4.3 小时 |
+| 数据库写路径无防护 | 🔴 **高（已修复）** | `database-firewall.ts` 从未注册（`$use` 已移除），实际裸 SQL 路径完全裸奔 |
 | 本地/线上数据分叉 | 🟠 中（已修复） | 本地连本地库且 cron 持续写入，数据永不合流 |
 | 缺少监控告警 | 🟠 中 | 无 Sentry、无外部 uptime 监控，故障发现依赖用户投诉 |
+| Cloudflare 防护缺失 | 🟠 中（已修复） | 灰云期间 WAF/DDoS 全失效；证书续期恢复后已切回橙云 |
 | 安全响应头缺失 | 🟡 低（已修复） | 缺 X-Frame-Options / CSP / Referrer-Policy 等 |
 | 限流覆盖不全 | 🟡 低 | 32 个变更类端点中仅 4 个有限流；但高危写路径已有鉴权兜底 |
 | Neon 连接耗尽 | 🟢 低 | 使用 PgBouncer pooler + 共享池，0.25 CU 规格绰绰有余 |
 
-**核心结论**：数据量完全不是瓶颈（4.4%）。真正的风险是 **LLM 成本失控** 和 **鉴权 fail-open**——两者都在本次评估中被实测发现并修复。
+**核心结论**：数据量完全不是瓶颈（4.4%）。真正的风险是 **LLM 成本失控**、**鉴权 fail-open** 和 **写路径无防护**——三者都在本次评估中被实测发现并修复。
 
 ---
 
@@ -178,9 +180,103 @@ if (existing.length > 0) return existing[0].id;   // ← 复用同一行
 
 ---
 
-## 五、🟡 风险与加固措施
+## 五、🔴 风险：数据库写路径无防护（已修复）
 
-### 5.1 缺少监控告警（建议项）
+### 5.1 虚假的安全感
+
+项目里有 `src/lib/database-firewall.ts`，`CLAUDE.md` 也写着「生产环境的 Prisma 查询受到 `src/lib/database-firewall.ts` 保护」。但：
+
+```typescript
+// src/lib/prisma.ts 的注释（实际情况）
+// NOTE: $use middleware was removed — it conflicts with Prisma 5.x's internal engine
+```
+
+**`$use` 中间件早已被移除**，防火墙文件从未被注册到任何地方。
+
+更关键的是：本项目真正的查询路径**不是 Prisma**，而是裸 SQL：
+
+| 路径 | 使用量 | 是否受防火墙保护 |
+|------|-------|-----------------|
+| `src/lib/db-pool.ts`（裸 SQL） | **60 处引用** | ❌ 完全没有 |
+| `src/lib/prisma.ts`（Prisma） | 少数 admin 路由 | ❌ 中间件已移除 |
+
+也就是说，**真实的写路径完全裸奔**，而文档给的是虚假的安全感。
+
+### 5.2 修复：护栏接到真实执行点
+
+新增 `src/lib/sql-guard.ts`，接在 `db-pool.ts` 的两个执行点（`runSql` / `runRawSql`）上，覆盖全部 60 处查询：
+
+| 规则 | 行为 |
+|------|------|
+| `TRUNCATE` / `DROP TABLE\|SCHEMA\|DATABASE\|INDEX` | 拒绝 |
+| `ALTER TABLE ... DROP COLUMN` | 拒绝 |
+| `GRANT` / `REVOKE` | 拒绝 |
+| `DELETE` / `UPDATE` 缺少 `WHERE` | 拒绝 |
+
+**仅生产环境生效**（本地开发/测试不受影响）；`ALLOW_DANGEROUS_SQL=true` 为一次性维护脚本的逃生门。
+
+### 5.3 抗绕过设计
+
+匹配前先剥离注释与字符串。其中**块注释替换为空串**（而非空格）—— 因为 PostgreSQL 的词法分析器会把被块注释拆开的关键字当作一个整体，护栏必须与之一致，否则 `TRUNC<块注释>ATE` 就能绕过。
+
+已用 31 个测试用例覆盖，其中 7 种绕过尝试：
+
+| 尝试 | 结果 |
+|------|------|
+| `TRUNCATE -- 注释\nTABLE comments` | 拦截 ✓ |
+| 关键字中间插块注释 | 拦截 ✓ |
+| 换行分隔关键字 | 拦截 ✓ |
+| 混合大小写 + 多空格 | 拦截 ✓ |
+| `SELECT 1; TRUNCATE TABLE ...` | 拦截 ✓ |
+| 字符串里含 `drop table` | 不误判 ✓ |
+| 表名含 `truncate_log` | 不误判 ✓ |
+
+### 5.4 附带修复：巡检脚本污染生产库
+
+本次新增的 `security-healthcheck.sh` 在验证限流时发送合法 payload，每次巡检在生产 `comments` 表留下 **10 条真实评论**（实测已污染，已清理）。
+
+改为发送**无效 payload**（缺 `content`）：限流检查发生在参数校验之前，因此无效请求同样计入配额并触发 429，但**不写入任何数据**。
+
+验证：巡检前后 `total` 均为 378，零写入。
+
+---
+
+## 六、🟠 风险：Cloudflare 防护缺失（已修复）
+
+### 6.1 问题
+
+架构迁移初期因 Vercel 边缘证书过期（Let's Encrypt 续期失败——域名 NS 指向 Cloudflare 导致 HTTP-01 验证走不通），Cloudflare 以 **Full (strict)** 模式校验源站失败，报 525/526，只能退回**灰云**（DNS-only）。
+
+灰云意味着流量**不经过 Cloudflare 边缘**：
+
+```
+DNS 解析结果 → 66.33.60.193 / 76.76.21.241（Vercel 直连 IP）
+响应头       → server: Vercel（无 cf-ray）
+```
+
+后果：**WAF / DDoS 防护 / 缓存 / 边缘限速全部失效**。这正是此前 P0 漏洞（未授权触发 LLM）能被直接利用的原因之一——攻击流量直达源站，无任何中间层拦截。
+
+### 6.2 修复
+
+根因已解决：重新 `vercel certs issue` 后证书恢复有效，且 `vercel certs ls` 显示 `renew: yes`（自动续期已恢复——灰云状态下验证链路不通是续期失败的根因）。
+
+切回橙云（`proxied=true`）后实测：
+
+| 项 | 结果 |
+|----|------|
+| 响应头 | `server: cloudflare` / `cf-ray: ...-NRT` / `cf-cache-status: DYNAMIC` ✓ |
+| HTTPS | `http=200`，`ssl_verify_result=0` ✓ |
+| 525 / 526 | **无** ✓ |
+| 功能 | 首页 / 评论 / guardian / health / auth 全部 200 ✓ |
+| 安全修复 | `POST /api/forum/debate` → 403，`POST /api/guardian/discussions` → 401 ✓ |
+
+> 💡 **维护要点**：必须保持 **CNAME** 形式，不要改成 A 记录。CNAME 下 Vercel 的证书签发与续期链路通畅，这是自动续期能恢复的前提。
+
+---
+
+## 七、🟡 风险与加固措施
+
+### 7.1 缺少监控告警（建议项）
 
 现状：**无 Sentry、无外部 uptime 监控**。cron 失败只有 `console.error`，无人收到通知。
 
@@ -191,13 +287,13 @@ if (existing.length > 0) return existing[0].id;   // ← 复用同一行
 2. Uptime 监控 `GET /api/health`（5 分钟间隔）
 3. cron 失败写 `admin_audit_logs` / 新建 `cron_failures` 表，后台面板可见
 
-### 5.2 安全响应头（已修复）
+### 7.2 安全响应头（已修复）
 
 线上实测原缺失 `X-Frame-Options` / `X-Content-Type-Options` / `Referrer-Policy` / `Permissions-Policy`。已在 `next.config.mjs` 统一补齐。
 
 > 刻意**未**设置严格 CSP：应用渲染远程图片（Unsplash / GitHub avatar）并使用 Tailwind 内联样式，生硬 CSP 会破坏 UI。若后续审计要求，需配合 per-route nonce 单独设计。
 
-### 5.3 限流覆盖不全（部分缓解）
+### 7.3 限流覆盖不全（部分缓解）
 
 32 个含 POST/PUT/DELETE 的端点中仅 4 个有限流。但高危写路径均有鉴权兜底：
 
@@ -213,7 +309,7 @@ if (existing.length > 0) return existing[0].id;   // ← 复用同一行
 
 **待办**：为 `/api/export/*`、`/api/analytics/*` 补限流，防止刷量占用函数并发额度。
 
-### 5.4 Debug 端点暴露（低风险，已缓解）
+### 7.4 Debug 端点暴露（低风险，已缓解）
 
 8 个 `/api/debug/*` 端点在生产暴露。实测敏感端点均有鉴权：
 
@@ -228,7 +324,7 @@ if (existing.length > 0) return existing[0].id;   // ← 复用同一行
 
 ---
 
-## 六、🟢 已排除的风险（附实测依据）
+## 八、🟢 已排除的风险（附实测依据）
 
 | 风险 | 排除依据 |
 |------|---------|
@@ -244,7 +340,7 @@ if (existing.length > 0) return existing[0].id;   // ← 复用同一行
 
 ---
 
-## 七、持续监控清单（已工具化）
+## 九、持续监控清单（已工具化）
 
 `scripts/security-healthcheck.sh` 覆盖 6 组检查，可随时执行：
 
@@ -266,7 +362,7 @@ BASE_URL=http://127.0.0.1:3030 ./scripts/security-healthcheck.sh  # 查本地
 
 ---
 
-## 八、剩余风险与后续建议
+## 十、剩余风险与后续建议
 
 | 优先级 | 事项 | 说明 |
 |--------|------|------|
@@ -280,7 +376,7 @@ BASE_URL=http://127.0.0.1:3030 ./scripts/security-healthcheck.sh  # 查本地
 
 ---
 
-## 九、回滚预案
+## 十一、回滚预案
 
 | 场景 | 操作 |
 |------|------|
@@ -292,12 +388,12 @@ BASE_URL=http://127.0.0.1:3030 ./scripts/security-healthcheck.sh  # 查本地
 
 ---
 
-## 十、架构现状速览
+## 十二、架构现状速览
 
 ```
                     ┌─────────────────────────┐
-   用户 ──DNS(灰云)──▶  Cloudflare  ──CNAME──▶  Vercel Edge  ──▶ Next.js (24/7)
-                    │   (仅 DNS，无 WAF/CDN)      证书至 2027-03    ├─ /api/*  → Neon (pgbouncer)
+   用户 ──DNS(橙云)──▶  Cloudflare  ──CNAME──▶  Vercel Edge  ──▶ Next.js (24/7)
+                    │  WAF/DDoS/缓存/限速        证书至 2027-03    ├─ /api/*  → Neon (pgbouncer)
                     └─────────────────────────┘                    └─ /api/cron/* → Vercel Cron (5 个/天)
                                                                           │
                     ┌─────────────────────────┐                          │
@@ -307,4 +403,7 @@ BASE_URL=http://127.0.0.1:3030 ./scripts/security-healthcheck.sh  # 查本地
                     └─────────────────────────┘                          └────────────┘
 ```
 
-**要点**：本机不再是单点故障（公网流量全部走 Vercel）；本机与线上共用同一个 Neon，不再有数据分叉。
+**要点**：
+- 本机不再是单点故障（公网流量全部走 Vercel + Cloudflare 边缘）
+- 本机与线上共用同一个 Neon，不再有数据分叉（实测 total 均为 388）
+- Cloudflare 橙云已恢复，WAF / DDoS 防护生效

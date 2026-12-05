@@ -91,8 +91,9 @@ Vercel 只配置了 `CRON_SECRET`，从未配置 `VERCEL_CRON_SECRET`。判断�
 
 ```
                     ┌────────────────────────────────┐
-   访客 ──────────► │ Cloudflare (橙云, 代理)        │
+   访客 ──────────►                     │ Cloudflare (橙云, 代理)        │
                     │ prismatic.zxqconsulting.com   │
+                    │ WAF / DDoS / 缓存 / 限速      │
                     └───────────────┬────────────────┘
                                     │ CNAME → cname.vercel-dns.com
                     ┌───────────────▼────────────────┐
@@ -104,12 +105,13 @@ Vercel 只配置了 `CRON_SECRET`，从未配置 `VERCEL_CRON_SECRET`。判断�
                                     │
                     ┌───────────────▼────────────────┐
                     │ 本机 Mac (后台工人)              │
+                    │  ├ DATABASE_URL → Neon pooler   │
                     │  ├ 批量蒸馏 / 语料处理            │
                     │  ├ 本地 LLM 推理（长任务）         │
-                    │  ├ 数据同步 → Neon               │
                     │  └ 调试 / 开发                    │
                     └────────────────────────────────┘
                      ✗ 不再对外提供服务，无可用性职责
+                     ✓ 与线上共用同一 Neon，无数据分叉
 ```
 
 ### 2.3 职责划分
@@ -178,31 +180,49 @@ vercel domains add prismatic.zxqconsulting.com
 
 **2.2 在 Cloudflare 修改 DNS 记录**
 
-✅ **已完成（2026-12-05）**。最终采用 **CNAME + 灰云**（`proxied=false`）：
+✅ **已完成（2026-12-05）**。当前配置为 **CNAME + 橙云**（`proxied=true`）：
 
 ```
 类型: CNAME
 名称: prismatic
 目标: cname.vercel-dns.com
-代理: DNS only（灰云）      ← 关键！
+代理: 已代理（橙云）      ← 2026-12-05 升级，见下方说明
 TTL: 自动（1）
 ```
 
-> ⚠️ **实测教训：不要用「橙云 + A 记录」**
+> 📌 **2026-12-05 更新：已从灰云切回橙云**
 >
-> Vercel 的域名管理页会建议 `A → 76.76.21.21`，但配合**橙云**会导致 **526 错误**：
-> Cloudflare 以 **Full (strict)** 模式校验源站证书，而 Vercel 边缘上那个域名的
-> Let's Encrypt 证书**已过期 22 天**（域名 NS 指向 Cloudflare，Vercel 的 HTTP-01
-> 验证走不通 → 自动续期失败）。
+> 最初因 Vercel 边缘证书过期（Let's Encrypt 续期失败，域名 NS 指向 Cloudflare
+> 导致 HTTP-01 验证走不通），Cloudflare 以 **Full (strict)** 模式校验源站失败，
+> 报 **525/526**，只能退回灰云（DNS-only）让浏览器直连 Vercel。
 >
-> 改成**灰云**后 DNS 直连 Vercel，浏览器直接看到 Vercel 签发的证书，问题消失。
+> **根因已解决**：重新执行 `vercel certs issue prismatic.zxqconsulting.com` 后，
+> 边缘证书恢复有效（`notAfter=2027-03-05`），且 `vercel certs ls` 显示
+> `renew: yes` —— **自动续期已恢复正常**（此前是因为灰云状态下 Vercel
+> 的验证链路不通）。
 >
-> 📌 这与账号下其余 14 个 `zxqconsulting.com` 子域的配置完全一致（例：
-> `biwako` → `8fce71e6a880c71f.vercel-dns-017.com`，灰云），是**已验证可用的范式**。
+> 切回橙云后实测：
 >
-> 💡 代价：灰云不走 Cloudflare 代理，失去 CDN 缓存 / WAF / DDoS 防护。
-> Vercel 自带 Edge Network + 基础防护，且源站本就直连 Vercel，够用。
-> 如需保留橙云，必须先把 Cloudflare 的 SSL 模式降为 **Flexible**（不推荐，有安全妥协）。
+> | 项 | 结果 |
+> |---|---|
+> | 响应头 | `server: cloudflare` / `cf-ray: ...-NRT` / `cf-cache-status: DYNAMIC` |
+> | HTTPS | `http=200`，`ssl_verify_result=0` |
+> | 525/526 | **无** |
+> | 功能验证 | 首页 / 评论 / guardian / health / auth 全部 200 |
+> | 安全修复 | `POST /api/forum/debate` → 403，`POST /api/guardian/discussions` → 401 |
+>
+> **收益**：恢复 Cloudflare WAF / DDoS 防护 / 缓存 / 边缘限速。
+> 这在灰云状态下是**完全失效**的 —— 也正是此前 P0 漏洞（未授权触发 LLM）
+> 能被直接利用的原因之一。
+>
+> ⚠️ **切回灰云的回滚方式**：把同一条记录的 `proxied` 改回 `false` 即可，
+> 无需改动其他任何配置（脚本 `scripts/switch-cf-origin-to-vercel.sh` 支持）。
+
+> ⚠️ **仍需避免：「橙云 + A 记录」**
+>
+> Vercel 的域名管理页会建议 `A → 76.76.21.21`，但配合**橙云 + A 记录**曾在
+> 实测中报 526。保持 **CNAME → cname.vercel-dns.com** 即可，CNAME 形式下
+> 源站证书由 Vercel 统一签发与续期，不依赖 A 记录指向的固定 IP。
 
 **一键执行脚本**（已写好，安全默认 dry-run）：
 
@@ -383,8 +403,9 @@ plist 中改为：
 
 | 项 | 值 |
 |---|---|
-| DNS | `CNAME prismatic.zxqconsulting.com → cname.vercel-dns.com`（灰云） |
-| 证书 | Let's Encrypt，`notAfter=2027-03-05`（90 天，Vercel 自动续期） |
+| DNS | `CNAME prismatic.zxqconsulting.com → cname.vercel-dns.com`（**橙云 proxied=true**） |
+| 代理 | `server: cloudflare` / `cf-ray` / `cf-cache-status: DYNAMIC` |
+| 证书 | Let's Encrypt，`notAfter=2027-03-05`（90 天，Vercel 自动续期 `renew: yes`） |
 | 边缘 IP | 5 个全部验证通过（66.33.60.129/.194、76.76.21.21/.22/.93） |
 | 浏览器验收 | 页面正常、评论区 375 条、筛选切换正常、**零错误** |
 
@@ -460,8 +481,11 @@ curl -X POST "https://api.cloudflare.com/client/v4/zones/0222dc9d5717d6c5aee2e61
 
 1. **证书自动续期**：Vercel 会每 90 天自动续签（下次约 2027-03-05）。若届时失败，
    手动执行 `vercel certs issue prismatic.zxqconsulting.com`。
-2. **失去 Cloudflare 代理**：灰云意味着没有 CDN 缓存 / WAF / DDoS 防护。
-   若后续需要，得先把 Cloudflare SSL 模式降为 Flexible 才能避免 526 —— 但这会降低安全性，
-   更推荐的做法是给 Vercel 配 WAF / 限流，或另找 CDN 前置。
-3. **本地 3030 服务**：现已是纯后台角色（不再对外）。阶段 4 会把本地 `DATABASE_URL`
-   指向 Neon，让批量任务直接读写线上库。
+   ⚠️ 保持 **CNAME** 形式（不要改成 A 记录）—— CNAME 下 Vercel 的 HTTP-01
+   验证链路通畅，自动续期才能正常工作（此前失效的根因）。
+2. **Cloudflare 橙云（已恢复）**：橙云提供 WAF / DDoS 防护 / 缓存 / 边缘限速。
+   若因故需临时退回灰云，把 DNS 记录的 `proxied` 改回 `false` 即可，
+   但会失去上述防护 —— 仅作为应急手段。
+3. **本地 3030 服务**：现已是纯后台角色（不再对外），且 `DATABASE_URL` 已指向
+   Neon pooler（`PRISMATIC_ROLE=worker`），本地与线上共用同一数据源，
+   **数据不再分叉**（实测本地/线上 comments total 均为 388）。
