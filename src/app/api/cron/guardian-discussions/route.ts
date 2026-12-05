@@ -8,6 +8,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { runGuardianAutonomousDiscussion } from '@/lib/guardian-discussion-engine';
 import { isCronAuthorized } from '@/lib/cron-auth';
 
+// 守望者讨论实测 ~10-15 秒。声明执行上限，避免函数中途被杀导致状态卡住。
+export const maxDuration = 60;
+
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {

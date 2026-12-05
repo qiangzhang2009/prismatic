@@ -8,6 +8,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { runDailyDebate } from '@/lib/debate-arena-engine';
 import { isCronAuthorized } from '@/lib/cron-auth';
 
+// 辩论生成实测 13-19 秒。必须声明足够的执行上限，否则函数会在中途被杀，
+// debate 停留在 status='running'，后续触发重复重跑（实测事故：48 turns / 4.3 小时）。
+export const maxDuration = 60;
+
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {

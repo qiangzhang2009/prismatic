@@ -5,6 +5,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runGuardianAutonomousDiscussion } from '@/lib/guardian-discussion-engine';
 
+// 守望者自动讨论实测需要 ~10-15 秒（多轮真实 LLM 调用）。
+// 不声明 maxDuration 时，函数可能在计划默认上限（约 10s）被杀掉，
+// 讨论记录停留在未完成状态，重复触发会反复重跑并烧掉 LLM 配额。
+export const maxDuration = 60;
+
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {

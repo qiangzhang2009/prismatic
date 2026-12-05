@@ -681,17 +681,40 @@ export async function runDailyDebate(
     `);
     if (Array.isArray(existingToday) && existingToday.length > 0) {
       const row = existingToday[0] as any;
+
       if (row.status === 'completed') {
         console.log(
           `[Debate Arena] Today's debate #${row.id} already completed — skipping re-run.`,
         );
         return { success: true, debateId: row.id, topic: row.topic };
       }
+
       if (row.status === 'running') {
-        console.log(
-          `[Debate Arena] Today's debate #${row.id} is still running — skipping re-run.`,
-        );
-        return { success: true, debateId: row.id, topic: row.topic };
+        // ── 僵尸 running 状态的恢复 ────────────────────────────────────────────
+        //
+        // 函数可能在生成途中被平台杀掉（超时/冷启动被中断），留下一个永远
+        // 停在 'running' 的辩论。这种僵尸状态必须能被恢复，否则当天就再也不会
+        // 产出完整辩论了。
+        //
+        // 判定：running 超过 STALE_RUNNING_MS（默认 10 分钟）即视为僵尸。
+        // 正常生成只需 15-19 秒，10 分钟远大于此，不会误伤正常执行。
+        const STALE_RUNNING_MS = 10 * 60 * 1000;
+        const startedAt = new Date(row.created_at ?? row.createdAt ?? 0).getTime();
+        const ageMs = Date.now() - startedAt;
+
+        if (ageMs > STALE_RUNNING_MS) {
+          console.warn(
+            `[Debate Arena] Debate #${row.id} stuck in 'running' for ${Math.round(ageMs / 1000)}s ` +
+              `— treating as stale, restarting it.`,
+          );
+          // 重置状态，让下面的正常流程接管（并由 recordDebateTurn 的上限兜底）
+          await updateDebateStatus(row.id, 'scheduled');
+        } else {
+          console.log(
+            `[Debate Arena] Today's debate #${row.id} is running (${Math.round(ageMs / 1000)}s ago) — skipping re-run.`,
+          );
+          return { success: true, debateId: row.id, topic: row.topic };
+        }
       }
       // status === 'scheduled' → 允许继续（这是正常的首次执行路径）
     }

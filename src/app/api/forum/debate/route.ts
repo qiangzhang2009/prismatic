@@ -16,6 +16,14 @@ import { getDebateByDate, getRecentDebates, getDebateById, incrementDebateView, 
 
 export const runtime = 'nodejs';
 
+// Vercel 函数执行上限。
+// 辩论生成实测需要 13-19 秒（3 轮发言 + 总结，每轮一次真实 LLM 调用）。
+// 计划默认上限（Hobby 约 10s / Pro 60s）会在生成中途把函数杀掉，
+// 后果是：debate 停留在 status='running'，下次触发时又被当成"未完成"重跑，
+// 于是同一个 debate 被反复追加 turn（实测一次事故产生 48 个 turn / 跨 4.3 小时）。
+// 声明 60s 让函数有机会跑完，把状态正确推进到 'completed'。
+export const maxDuration = 60;
+
 /** Runs an async function with an explicit timeout. */
 async function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout>;
