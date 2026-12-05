@@ -1,10 +1,14 @@
 /**
  * DEBUG: Guardian system diagnostic
- * GET /api/debug/guardian?key=debug-admin-key-2026
+ * GET /api/debug/guardian
+ *
+ * Auth: admin session (cookie or Bearer token). This endpoint performs
+ * INSERTs, so it must never be reachable with a hardcoded key.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { getPersonasByIds, PERSONAS } from '@/lib/personas';
+import { authenticateAdminRequest } from '@/lib/user-management';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,9 +20,9 @@ function getWeekStart(date: Date): Date {
 }
 
 export async function GET(req: NextRequest) {
-  const adminKey = new URL(req.url).searchParams.get('key') || '';
-  if (adminKey !== 'debug-admin-key-2026') {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
   }
 
   const DATABASE_URL = process.env.DATABASE_URL;

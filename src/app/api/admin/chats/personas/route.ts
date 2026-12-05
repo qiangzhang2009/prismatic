@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 import { getPersonasByIds } from '@/lib/personas';
 
 function getPool() {

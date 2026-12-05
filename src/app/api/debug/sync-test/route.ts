@@ -1,15 +1,25 @@
 /**
  * POST /api/debug/sync-test — Diagnostic endpoint for testing sync connectivity.
- * This endpoint bypasses auth and logs EVERYTHING to help debug WeChat WebView issues.
+ *
+ * NOTE: request headers are deliberately NOT dumped to the server log. The
+ * `cookie` header carries the session token, and logging it would leak live
+ * credentials into log aggregation. Only non-sensitive headers are recorded.
  */
 import { NextRequest, NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
+/** Headers that are safe to log. Everything else (cookie, authorization, …) is redacted. */
+const SAFE_HEADERS = ['user-agent', 'origin', 'referer', 'accept', 'content-type', 'x-device-id'];
+
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
   const headers: Record<string, string> = {};
-  req.headers.forEach((v, k) => { headers[k] = v; });
+  req.headers.forEach((v, k) => {
+    if (SAFE_HEADERS.includes(k.toLowerCase())) headers[k] = v;
+  });
+
+  const cookieHeader = req.headers.get('cookie') || '';
 
   console.log('[SYNC-DIAG] POST /api/debug/sync-test hit!');
   console.log('[SYNC-DIAG] deviceId:', body.deviceId);
@@ -18,8 +28,8 @@ export async function POST(req: NextRequest) {
   console.log('[SYNC-DIAG] user-agent:', headers['user-agent']);
   console.log('[SYNC-DIAG] origin:', headers['origin']);
   console.log('[SYNC-DIAG] referer:', headers['referer']);
-  console.log('[SYNC-DIAG] cookie length:', headers['cookie']?.length);
-  console.log('[SYNC-DIAG] all headers:', JSON.stringify(headers));
+  console.log('[SYNC-DIAG] cookie length:', cookieHeader.length);
+  console.log('[SYNC-DIAG] headers (safe subset):', JSON.stringify(headers));
 
   return NextResponse.json({
     received: true,
@@ -28,7 +38,7 @@ export async function POST(req: NextRequest) {
     userAgent: headers['user-agent'],
     origin: headers['origin'],
     referer: headers['referer'],
-    cookiePresent: !!(headers['cookie']),
+    cookiePresent: cookieHeader.length > 0,
     serverTime: new Date().toISOString(),
   });
 }
@@ -47,6 +57,6 @@ export async function GET(req: NextRequest) {
     serverTime: new Date().toISOString(),
     userAgent: req.headers.get('user-agent') || '',
     referer: req.headers.get('referer') || '',
-    cookiePresent: !!(req.headers.get('cookie')),
+    cookiePresent: !!req.headers.get('cookie'),
   });
 }

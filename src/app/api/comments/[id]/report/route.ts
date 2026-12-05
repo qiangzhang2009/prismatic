@@ -2,10 +2,9 @@
  * Comments Report API - POST (report a comment)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
-import { cookies } from 'next/headers';
 
-const prisma = new PrismaClient();
+import { cookies } from 'next/headers';
+import { prisma } from '@/lib/prisma';
 
 const REPORT_REASONS = [
   { id: 'spam', label: '垃圾广告' },

@@ -9,7 +9,7 @@
 export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { authenticateAdminRequest } from '@/lib/user-management';
 import { getDebateByDate, getRecentDebates, runDailyDebate, getDebateById } from '@/lib/debate-arena-engine';
 import {

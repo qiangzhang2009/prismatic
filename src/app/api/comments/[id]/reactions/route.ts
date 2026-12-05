@@ -2,10 +2,10 @@
  * Comments Reactions API - POST (add/remove reaction)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
 import { cookies } from 'next/headers';
-
-const prisma = new PrismaClient();
+import { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/prisma';
+import { normalizeReactions } from '@/lib/comment-reactions';
 
 const VALID_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '💯', '✨', '🎉'];
 
@@ -39,12 +39,12 @@ export async function POST(
       return NextResponse.json({ error: 'Comment not found' }, { status: 404 });
     }
 
-    const reactions: any[] = typeof comment.reactions === 'string'
-      ? JSON.parse(comment.reactions as string)
-      : (comment.reactions || []);
+    // Normalize whatever shape is currently stored (array / object / JSON string)
+    // into a flat array of reaction entries.
+    const reactions = normalizeReactions(comment.reactions);
 
     const existingIndex = reactions.findIndex(
-      (r: any) => r.emoji === emoji && r.visitorId === visitorId
+      r => r.emoji === emoji && r.visitorId === visitorId
     );
 
     if (existingIndex >= 0) {
@@ -53,9 +53,12 @@ export async function POST(
       reactions.push({ emoji, visitorId, addedAt: new Date().toISOString() });
     }
 
+    // Store as a JSON array (the canonical format) rather than a JSON string.
+    // Prisma's Json type does not accept a typed interface directly, so the
+    // entries are widened to a plain JSON value first.
     await prisma.comment.update({
       where: { id },
-      data: { reactions: JSON.stringify(reactions) },
+      data: { reactions: reactions as unknown as Prisma.InputJsonValue },
     });
 
     const counts: Record<string, number> = {};
@@ -63,7 +66,7 @@ export async function POST(
       counts[r.emoji] = (counts[r.emoji] || 0) + 1;
     }
 
-    const userReacted = reactions.some((r: any) => r.visitorId === visitorId);
+    const userReacted = reactions.some(r => r.visitorId === visitorId);
 
     return NextResponse.json({
       success: true,

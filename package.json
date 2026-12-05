@@ -30,7 +30,8 @@
     "-- DANGEROUS: Only for local development reset --": "",
     "db:reset": "ts-node -e \"console.log('⚠️  WARNING: This will DELETE ALL local data!');console.log('For production reset, use db:migrate:safe + manual restore.');process.exit(1);\"",
     "-- Never add --accept-data-loss to any command --": "",
-    "test": "vitest"
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^0.0.18",
@@ -51,6 +52,8 @@
     "@tanstack/react-query": "^5.99.0",
     "@tanstack/react-query-devtools": "^5.99.0",
     "@types/d3": "^7.4.3",
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.6",
     "@upstash/redis": "^1.29.0",
     "ai": "^3.2.0",
     "bcryptjs": "^3.0.3",
@@ -68,6 +71,8 @@
     "next": "^15.0.0",
     "next-auth": "^4.24.7",
     "nodemailer": "^7.0.13",
+    "pg": "^8.23.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-hot-toast": "^2.6.0",

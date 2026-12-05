@@ -9,7 +9,7 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 import { getPersonasByIds } from '@/lib/personas';
 
 function getPool() {
@@ -67,7 +67,8 @@ export async function GET(req: NextRequest) {
     } else if (billingMode === 'B') {
       conditions.push(`(u."apiKeyEncrypted" IS NULL OR u."apiKeyStatus" != 'valid')`);
     }
-    conditions.push(`(SELECT COUNT(*) FROM messages m WHERE m."conversationId" = c.id AND m.content != '[message-counted]') > 0`);
+    // NOTE: "按用户查询对话" 应该返回该用户的所有 conversations，不应被"必须有消息"过滤。
+    // [message-counted] sentinel 只在 messages 维度排除。
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 

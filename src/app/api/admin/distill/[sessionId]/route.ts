@@ -7,12 +7,19 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { authenticateAdminRequest } from '@/lib/user-management';
 
 interface RouteParams {
   params: Promise<{ sessionId: string }>;
 }
 
 export async function GET(req: NextRequest, { params }: RouteParams) {
+  // Distillation sessions carry prompt/result payloads and cost data — admin only.
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+  }
+
   try {
     const { sessionId } = await params;
     const session = await prisma.distillSession.findUnique({
@@ -46,6 +53,12 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
 }
 
 export async function DELETE(req: NextRequest, { params }: RouteParams) {
+  // Cancelling a running distillation is a destructive admin action.
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+  }
+
   try {
     const { sessionId } = await params;
     const session = await prisma.distillSession.findUnique({

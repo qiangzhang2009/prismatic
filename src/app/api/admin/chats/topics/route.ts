@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 
 function getPool() {
   const url = process.env.DATABASE_URL;
@@ -72,6 +72,19 @@ export async function GET(req: NextRequest) {
 
     const deepseekKey = process.env.DEEPSEEK_API_KEY;
     console.log(`[Topics] deepseekKey present: ${!!deepseekKey}, conversations: ${totalConversations}, samples: ${topicSamples.length}`);
+
+    // Skip LLM call when there are no real conversations to cluster.
+    // Without this guard, DeepSeek hallucinates topics from empty samples,
+    // making the admin dashboard show fake "count: 0" topic clusters.
+    if (totalConversations === 0 || topicSamples.length === 0) {
+      return NextResponse.json({
+        topics: [],
+        totalConversations,
+        sampledFrom: Math.min(500, totalConversations),
+        period: { days },
+        error: `过去 ${days} 天内没有真实对话内容（${totalConversations} 条对话均无消息），无法进行话题聚类。`,
+      });
+    }
 
     if (!deepseekKey) {
       return NextResponse.json({ topics: [], totalConversations, sampledFrom: Math.min(500, totalConversations), period: { days }, error: '未配置 DeepSeek API Key，无法进行话题聚类分析' });

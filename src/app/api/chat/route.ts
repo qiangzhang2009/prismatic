@@ -30,7 +30,7 @@ import { resolveBillingMode } from '@/lib/billing/engine';
 
 export const runtime = 'nodejs';
 
-function getModelName(llmType: 'deepseek' | 'openai' | 'anthropic'): string {
+export function getModelName(llmType: 'deepseek' | 'openai' | 'anthropic'): string {
   switch (llmType) {
     case 'openai': return 'gpt-4o';
     case 'anthropic': return 'claude-sonnet-4-20250514';
@@ -316,7 +316,7 @@ export async function persistConversation(
  * - 旧代码 0.00027 仅是估算的 27%，导致页面显示的 API 成本严重偏低
  *   （实际成本约为显示值的 3.7 倍）
  */
-function estimateTokenCost(model: string, inputTokens: number, outputTokens: number): { tokensInput: number; tokensOutput: number; cost: number } {
+export function estimateTokenCost(model: string, inputTokens: number, outputTokens: number): { tokensInput: number; tokensOutput: number; cost: number } {
   // DeepSeek 官方定价（2026年）: Input ¥1.00/1M, Output ¥2.00/1M
   // https://api-docs.deepseek.com/quick_start/pricing
   // Flash 模型含 Prompt Cache，综合实测 input 成本约 ¥0.30/1M
@@ -468,10 +468,44 @@ async function handleSolo(
 ) {
   const persona = personas[0];
 
+  const edna = persona.expressionDNA || {};
+
+  // Build voice profile: pull actual extracted DNA fields from the persona, not
+  // abstract boilerplate from systemPromptTemplate (which said "语气：中性" for
+  // every persona and is the source of the "AI 味").
+  const sigWords = Array.isArray(persona?.signatureWords)
+    ? persona.signatureWords.map((w: any) => w.wordZh || w.word).filter(Boolean).join('、')
+    : '';
+  const verbalMarkers = Array.isArray(edna?.verbalMarkers) ? edna.verbalMarkers : [];
+  const forbidden = Array.isArray(edna?.forbiddenWords) ? edna.forbiddenWords : [];
+  const toneLabel = edna?.tone && edna.tone !== 'formal' ? edna.tone : '';
+  const certaintyLabel = edna?.certaintyLevel || '';
+  const speakingStyle = edna?.speakingStyle || '';
+  const chineseAdaptation = edna?.chineseAdaptation || '';
+  const rhythm = edna?.rhythm || '';
+  const sentenceStyle = Array.isArray(edna?.sentenceStyle) ? edna.sentenceStyle : [];
+  const humorStyle = edna?.humorStyle || '';
+  const quotePatterns = Array.isArray(edna?.quotePatterns) ? edna.quotePatterns : [];
+
+  const voiceProfileLines: string[] = [];
+  if (speakingStyle) voiceProfileLines.push(`【说话风格】${speakingStyle}`);
+  if (rhythm) voiceProfileLines.push(`【节奏】${rhythm}`);
+  if (toneLabel) voiceProfileLines.push(`【语调】${toneLabel}`);
+  if (certaintyLabel) voiceProfileLines.push(`【确信度】${certaintyLabel}`);
+  if (humorStyle) voiceProfileLines.push(`【幽默】${humorStyle}`);
+  if (sentenceStyle.length) voiceProfileLines.push(`【句式习惯】${sentenceStyle.join('；')}`);
+  if (quotePatterns.length) voiceProfileLines.push(`【引用习惯】${quotePatterns.join('；')}`);
+  if (verbalMarkers.length) voiceProfileLines.push(`【口头禅/常用短语（必须自然穿插）】${verbalMarkers.join('、')}`);
+  if (sigWords) voiceProfileLines.push(`【标志词（适当嵌入表达）】${sigWords}`);
+  if (forbidden.length) voiceProfileLines.push(`【禁用词（不要使用）】${forbidden.join('、')}`);
+  if (chineseAdaptation) voiceProfileLines.push(`【中文表达策略】${chineseAdaptation}`);
+  voiceProfileLines.push(`【指令】上面的口头禅/标志词要在合适场景自然出现1-2次，而不是每句都用；用第一人称"我"；像真人一样说话，不要"作为..."或"从XX角度看..."的 AI 腔。`);
+
   const systemPrompt = `${persona.systemPromptTemplate}
 Identity: ${persona.identityPrompt}
 Strengths: ${persona.strengths.map((s: string | { text: string; textZh?: string; description?: string; descriptionZh?: string }) => typeof s === 'string' ? s : (s.textZh || s.text || s.description || '')).join(', ')}
-Use "I" not "this persona would...".`;
+
+${voiceProfileLines.join('\n')}`;
 
   const msgs: any[] = [{ role: 'system', content: systemPrompt }];
 
@@ -511,12 +545,30 @@ async function handlePrism(
   // Step 1: Parallel perspective answers
   const perspectiveResults = await Promise.allSettled(
     personas.map(async (persona) => {
+      const edna = persona.expressionDNA || {};
+      const sigWords = Array.isArray(persona?.signatureWords)
+        ? persona.signatureWords.map((w: any) => w.wordZh || w.word).filter(Boolean).join('、')
+        : '';
+      const verbalMarkers = Array.isArray(edna?.verbalMarkers) ? edna.verbalMarkers : [];
+      const forbidden = Array.isArray(edna?.forbiddenWords) ? edna.forbiddenWords : [];
+      const speakingStyle = edna?.speakingStyle || '';
+      const chineseAdaptation = edna?.chineseAdaptation || '';
+      const voiceLines: string[] = [];
+      if (speakingStyle) voiceLines.push(`【说话风格】${speakingStyle}`);
+      if (verbalMarkers.length) voiceLines.push(`【口头禅】${verbalMarkers.join('、')}`);
+      if (sigWords) voiceLines.push(`【标志词】${sigWords}`);
+      if (forbidden.length) voiceLines.push(`【禁用词】${forbidden.join('、')}`);
+      if (chineseAdaptation) voiceLines.push(`【中文策略】${chineseAdaptation}`);
+      voiceLines.push('用第一人称"我"，150字以内，自然穿插口头禅/标志词，像真人说话。');
+
       const prompt = `${persona.systemPromptTemplate}
 Identity: ${persona.identityPrompt}
 
+${voiceLines.join('\n')}
+
 问题：「${question}」
 
-用你的视角和思维方式回答这个问题。150字以内，直接、有观点、像你在说话。`;
+用你的视角和思维方式回答这个问题。`;
       const result = await safeLLM(userId, userPlan, provider, apiKey,
         [{ role: 'system', content: prompt }, { role: 'user', content: question }],
         { temperature: 0.7, maxTokens: 250 }
@@ -612,21 +664,22 @@ async function handleRoundtable(
   // Keep the prompt simple and natural. Over-specifying the format (e.g.
   // "must output exactly N lines") has been observed to cause DeepSeek to
   // return an empty string — likely a safety/policy filter response.
+  const names = speakers.map((p) => p.nameZh).join('、');
   const systemPrompt = `你是一名圆桌主持人。下面列了几位思想家，请你引导他们围绕用户给出的"话题"展开对话。
 
 要求：
-- 每人说一句话（不超过 60 字），共进行 2 轮
-- 用中文回复
-- 严格按下面的格式输出 ${speakers.length * 2 + 1} 行（${speakers.length} 人 × 2 轮 + 1 行总结）
+- **每一位人物都必须发言，且各发言 2 轮**（即 ${names} 每人各有 2 行发言）
+- 每人每次发言不超过 60 字，用中文回复
+- 总共输出 ${speakers.length * 2 + 1} 行（${speakers.length} 人 × 2 轮 + 1 行总结）
 
 格式：
-**人物名**: 发言内容
-（最后一行）
-**总结**: 一句话指出各方的盲点与碰撞点（不超过 50 字）
+- 发言行：**人物名**: 发言内容
+- 最后一行：**总结**: 一句话指出各方的盲点与碰撞点（不超过 50 字）
 
-注意：
-- 每行以 ** 开头，后接人物名字，再接冒号（半角":"或全角"："都可以）和发言内容
-- 不要输出任何额外说明、标题或前后缀`;
+严格约束：
+- 人物名必须与题目给出的人物名完全一致（不要加别名、不要改字）
+- 第一轮按题目列出的人物顺序各说一句；第二轮同样按顺序各说一句
+- 不要遗漏任何人物，不要输出额外说明、标题或前后缀`;
 
   const userPrompt = `话题：${topic}
 人物：${speakerList}
@@ -682,6 +735,23 @@ async function handleRoundtable(
   // dialogue block (the system prompt asks for that structure explicitly).
   const SUMMARY_KEYWORDS = /总结|盲点|碰撞|共识|启示|结论|核心/;
 
+  // Resolve a speaker name from the LLM response to a persona id.
+  // Handles exact match, partial matches (e.g. "乔布斯" → "史蒂夫·乔布斯"),
+  // and strings containing surrounding whitespace.
+  // Fallback: if no match, use positional assignment (best-effort).
+  //
+  // Declared at function scope because it is used by the markdown strategy,
+  // the JSON fallback strategy, and the missing-speaker retry path.
+  const resolveSpeakerId = (name: string, idx: number): string => {
+    const clean = name.replace(/[\s*]/g, '');
+    if (speakerMap[name]) return speakerMap[name];
+    // Partial: one contains the other
+    for (const sp of speakers) {
+      if (clean.includes(sp.nameZh) || sp.nameZh.includes(clean)) return sp.id;
+    }
+    return speakers[idx % speakers.length]?.id ?? 'unknown';
+  };
+
   if (markdownMatches.length > 0) {
     // Try to find the summary line by:
     //   (a) speaker name matches summary keywords, OR
@@ -698,7 +768,7 @@ async function handleRoundtable(
 
     turns = dialogueMatches.map((m, i) => ({
       round: Math.floor(i / speakers.length),
-      speakerId: speakerMap[m.speakerName] ?? speakers[i % speakers.length]?.id ?? 'unknown',
+      speakerId: resolveSpeakerId(m.speakerName, i),
       speakerName: m.speakerName,
       content: m.content,
       timestamp: new Date().toISOString(),
@@ -718,7 +788,7 @@ async function handleRoundtable(
         const parsed = JSON.parse(jsonMatch[0]);
         turns = (parsed.turns ?? []).map((t: any, i: number) => ({
           round: t.round ?? Math.floor(i / speakers.length),
-          speakerId: t.speakerId ?? speakers[i % speakers.length]?.id ?? 'unknown',
+          speakerId: t.speakerId ?? resolveSpeakerId(t.speakerName ?? '', i),
           speakerName: t.speakerName ?? '',
           content: t.content ?? '',
           timestamp: new Date().toISOString(),
@@ -742,6 +812,58 @@ async function handleRoundtable(
   }
   if (!convergence) {
     throw new Error('Roundtable 解析失败：未能从 LLM 返回中提取总结。');
+  }
+
+  // Completeness check: ensure every persona has spoken at least once.
+  // If some personas are missing (LLM occasionally drops names), retry once
+  // with an explicit "补充缺失" instruction appended to the user prompt.
+  const spokenNames = new Set(turns.map((t) => t.speakerName));
+  const missing = speakers.filter((p) => !spokenNames.has(p.nameZh));
+  if (missing.length > 0 && missing.length < speakers.length) {
+    console.warn('[Roundtable] Missing speakers:', missing.map((p) => p.nameZh).join(','), '— retrying');
+    const missingNames = missing.map((p) => p.nameZh).join('、');
+    const retryUserPrompt = `${userPrompt}\n\n上一版遗漏了以下人物，本次请确保他们必须发言 2 轮：${missingNames}`;
+    const retry = await safeLLM(userId, userPlan, provider, apiKey,
+      [{ role: 'system', content: systemPrompt }, { role: 'user', content: retryUserPrompt }],
+      { temperature: 0.85, maxTokens: 1500 }
+    );
+    if (retry.success && retry.content?.trim()) {
+      const retryRaw = retry.content.trim();
+      const retryMatches: { speakerName: string; content: string }[] = [];
+      let rm;
+      while ((rm = speakerRegex.exec(retryRaw)) !== null) {
+        retryMatches.push({ speakerName: rm[1].trim(), content: rm[2].trim() });
+      }
+      if (retryMatches.length > 0) {
+        const byKeyword2 = retryMatches.find((m) => SUMMARY_KEYWORDS.test(m.speakerName));
+        const byPosition2 = retryMatches[retryMatches.length - 1];
+        const summary2 = byKeyword2 && byKeyword2 !== byPosition2 ? byKeyword2 : byPosition2;
+        const dialogue2 = retryMatches.filter((m) => m !== summary2);
+        const retrySpoken = new Set(dialogue2.map((m) => m.speakerName));
+        const stillMissing = missing.filter((p) => !retrySpoken.has(p.nameZh));
+        if (stillMissing.length < missing.length) {
+          // Merge: keep only retry turns for the missing speakers, in proper order
+          const retryTurns = dialogue2.map((m, i) => ({
+            round: Math.floor(i / speakers.length),
+            speakerId: resolveSpeakerId(m.speakerName, i),
+            speakerName: m.speakerName,
+            content: m.content,
+            timestamp: new Date().toISOString(),
+          }));
+          // Rebuild turns preserving order: interleave by round
+          const allByName = [...turns, ...retryTurns];
+          const seen = new Set<string>();
+          const deduped: any[] = [];
+          // Keep the first occurrence per (speaker, round) to avoid duplicates
+          for (const t of allByName) {
+            const key = `${t.speakerName}@${t.round}`;
+            if (!seen.has(key)) { seen.add(key); deduped.push(t); }
+          }
+          turns = deduped;
+          console.log('[Roundtable] After retry: turns=', turns.length, 'speakers=', new Set(turns.map(t => t.speakerName)).size);
+        }
+      }
+    }
   }
 
   return {

@@ -6,10 +6,9 @@
 export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
-import { authenticateAdminRequest, updateUserAdmin, deleteUser, canUseProFeatures } from '@/lib/user-management';
 
-const prisma = new PrismaClient();
+import { authenticateAdminRequest, updateUserAdmin, deleteUser, canUseProFeatures } from '@/lib/user-management';
+import { prisma } from '@/lib/prisma';
 
 export async function GET(req: NextRequest) {
   try {

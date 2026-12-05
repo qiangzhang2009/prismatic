@@ -8,7 +8,7 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 import { getPersonasByIds } from '@/lib/personas';
 
 function getPool() {
@@ -77,7 +77,8 @@ export async function GET(req: NextRequest) {
     } else if (billingMode === 'B') {
       conditions.push(`(u."apiKeyEncrypted" IS NULL OR u."apiKeyStatus" != 'valid')`);
     }
-    conditions.push(`(SELECT COUNT(*) FROM messages m WHERE m."conversationId" = c.id AND m.content != '[message-counted]') > 0`);
+    // NOTE: "对话列表" 应该展示所有 conversations（包括空的），不应该被"必须有消息"过滤。
+    // [message-counted] sentinel 只在 messages 维度排除（见下方 json_agg）。
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const offset = (page - 1) * pageSize;

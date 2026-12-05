@@ -2,10 +2,9 @@
  * Comments Replies API - GET (list replies for a comment)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
-import { getAvatarUrl } from '@/lib/geo';
 
-const prisma = new PrismaClient();
+import { getAvatarUrl } from '@/lib/geo';
+import { prisma } from '@/lib/prisma';
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -48,6 +47,9 @@ export async function GET(req: NextRequest) {
           mentionedGuardianReply: r.mentionedGuardianReply ?? null,
           mentionedGuardianId: r.mentionedGuardianId ?? null,
           ipHash: r.ipHash ?? null,
+          // Required by the client to decide whether the current visitor may
+          // delete their own reply.
+          userId: r.userId ?? null,
         };
       }),
     });

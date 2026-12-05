@@ -9,7 +9,7 @@
 export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { authenticateRequest, authenticateAdminRequest } from '@/lib/user-management';
 import { nanoid } from 'nanoid';
 import { randomBytes } from 'crypto';
@@ -229,9 +229,11 @@ export async function PUT(req: NextRequest) {
     const fields = Object.keys(updates);
     if (fields.length > 1) {
       // Build dynamic SET clause
+      // NOTE: `db` is a tagged-template SQL helper, so raw SQL must go through
+      // `db.unsafe(query, params)` — calling `db.query(...)` throws at runtime.
       const setClauses = fields.map((k, i) => `"${k}" = $${i + 2}`).join(', ');
       const vals = [Number(id), ...fields.map(k => updates[k])];
-      await db.query(`UPDATE prismatic_affiliates SET ${setClauses} WHERE id = $1`, vals);
+      await db.unsafe(`UPDATE prismatic_affiliates SET ${setClauses} WHERE id = $1`, vals);
     }
 
     return NextResponse.json({ ok: true, message: '已更新' });

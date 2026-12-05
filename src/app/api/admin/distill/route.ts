@@ -33,7 +33,7 @@ async function verifyAdminAuth(req: NextRequest): Promise<{ authorized: boolean;
     if (!userId) return { authorized: false, error: 'Invalid token' };
 
     // Check admin role from DB
-    const { neon } = await import('@neondatabase/serverless');
+    const { neon } = await import('@/lib/db-pool');
     const connectionString = process.env.DATABASE_URL;
     if (connectionString) {
       const sql = neon(connectionString);
@@ -61,6 +61,8 @@ interface StartDistillRequest {
     strictMode?: boolean;
     outputLanguage?: 'zh-CN' | 'en-US';
     fallbackToV3?: boolean;
+    /** v4.1+: force a specific distillation version. Overrides DISTILLATION_VERSION env. */
+    version?: 'v4' | 'v5';
   };
 }
 
@@ -192,11 +194,16 @@ async function runV4Distillation(
       onProgress: (stage, progress) => {
         console.log(`[v4:${sessionId}] ${stage} = ${progress}%`);
       },
+      forceVersion: options?.version,
     });
 
     const legacyPersona = v4Result.persona.persona;
     finalScore = v4Result.pipelineResult.finalScore ?? 0;
     grade = v4Result.pipelineResult.grade ?? 'F';
+
+    // Determine actual version used
+    const actualVersion = options?.version ?? process.env.DISTILLATION_VERSION ?? 'v4';
+    const versionLabel = actualVersion === 'v5' ? 'v5 (focus + critique)' : 'v4 (legacy)';
 
     await prisma.distillSession.update({
       where: { id: sessionId },
@@ -220,14 +227,17 @@ async function runV4Distillation(
             score: finalScore,
             grade,
           },
-          version: 'v4',
+          version: actualVersion,
+          versionLabel,
+          // v5 extension: include QA pairs and stress test if available
+          v5Extension: (legacyPersona as any).distillationV5 ?? null,
         } as unknown as Prisma.InputJsonValue,
         totalCost: 0,
         totalTokens: 0,
       },
     });
 
-    console.log(`[v4:${sessionId}] Completed — Score: ${finalScore}, Grade: ${grade}`);
+    console.log(`[${versionLabel}:${sessionId}] Completed — Score: ${finalScore}, Grade: ${grade}`);
   } catch (err) {
     console.error(`[v4:${sessionId}] Error:`, err);
 
@@ -373,6 +383,9 @@ export async function POST(req: NextRequest) {
 
     runV4Distillation(sessionId, resolvedPersonaId, options).catch(() => {});
 
+    const actualVersion = options?.version ?? process.env.DISTILLATION_VERSION ?? 'v4';
+    const versionLabel = actualVersion === 'v5' ? 'v5 (focus + on-policy critique)' : 'v4 (legacy)';
+
     return NextResponse.json(
       {
         sessionId,
@@ -380,7 +393,9 @@ export async function POST(req: NextRequest) {
         personaName: resolvedPersona.nameZh || resolvedPersona.name,
         isNewPersona,
         status: 'pending',
-        message: `v4 distillation started. Pipeline version: v4`,
+        version: actualVersion,
+        versionLabel,
+        message: `Distillation started using ${versionLabel}`,
       },
       { status: 202 },
     );

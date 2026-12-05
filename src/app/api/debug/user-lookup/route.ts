@@ -1,29 +1,32 @@
 /**
  * DEBUG: Check user in both tables
- * GET /api/debug/user-lookup?email=xxx&key=xxx
+ * GET /api/debug/user-lookup?email=xxx
+ *
+ * Auth: admin session (cookie or Bearer token). This endpoint reads password
+ * hashes and performs write operations, so it must never be reachable with a
+ * hardcoded key that is committed to the repository.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
-import { PrismaClient } from '@prisma/client';
-import bcrypt from 'bcryptjs';
+import { neon } from '@/lib/db-pool';
 import crypto from 'crypto';
+import { prisma } from '@/lib/prisma';
+import { authenticateAdminRequest } from '@/lib/user-management';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+  }
+
   const DATABASE_URL = process.env.DATABASE_URL;
   if (!DATABASE_URL) {
     return NextResponse.json({ error: 'Database not configured' }, { status: 500 });
   }
   const sql = neon(DATABASE_URL);
-  const prisma = new PrismaClient();
   const { searchParams } = new URL(req.url);
   const email = searchParams.get('email') || '';
-  const adminKey = searchParams.get('key') || '';
-
-  if (adminKey !== 'debug-admin-key-2026') {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
 
   if (!email) {
     return NextResponse.json({ error: 'email param required' }, { status: 400 });
@@ -36,7 +39,7 @@ export async function GET(req: NextRequest) {
   let usersError = null;
   try {
     usersRows = await sql`
-      SELECT id, email, "passwordHash", status, role, plan, name, "createdAt", "updatedAt"
+      SELECT id, email, status, role, plan, name, "createdAt", "updatedAt"
       FROM users
       WHERE email = ${normalized}
       LIMIT 1
@@ -79,7 +82,11 @@ export async function GET(req: NextRequest) {
       id: usersRows[0].id,
       email: usersRows[0].email,
       status: String(usersRows[0].status),
-      hasPasswordHash: !!usersRows[0].passwordHash,
+      role: String(usersRows[0].role),
+      plan: String(usersRows[0].plan),
+      name: usersRows[0].name,
+      createdAt: usersRows[0].createdAt,
+      updatedAt: usersRows[0].updatedAt,
     } : null),
     User_table_prisma: prismaError ? { error: prismaError } : prismaRow,
     insert_test: { result: insertResult, error: insertError },

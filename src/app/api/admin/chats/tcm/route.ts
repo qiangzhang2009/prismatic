@@ -10,7 +10,7 @@ export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 import { TCM_PERSONAS } from '@/lib/tcm-personas';
 
 function getPool() {
@@ -54,9 +54,14 @@ export async function GET(req: NextRequest) {
     const userId = searchParams.get('userId') || '';
 
     const pool = getPool();
-    const conditions: string[] = [`c.type = 'TCM'`];
+    // TCM 对话识别：通过 personaIds 或 participants 包含任意 TCM persona 来判断
+    // (历史 conversations.type 都标 'CHAT'，TCM 维度的过滤必须靠 persona 字段)
+    const TCM_PERSONA_IDS = Object.keys(TCM_PERSONAS);
+    const conditions: string[] = [];
     const params: unknown[] = [];
     let p = 1;
+    conditions.push(`(c."personaIds" && $${p++}::text[] OR c.participants && $${p++}::text[])`);
+    params.push(TCM_PERSONA_IDS, TCM_PERSONA_IDS);
 
     if (userId) { conditions.push(`c."userId" = $${p++}`); params.push(userId); }
     if (dateFrom) { conditions.push(`c."updatedAt" >= $${p++}`); params.push(new Date(dateFrom)); }
@@ -69,8 +74,8 @@ export async function GET(req: NextRequest) {
       conditions.push(`(c."personaIds" @> $${p++} OR EXISTS (SELECT 1 FROM messages m WHERE m."conversationId" = c.id AND m."personaId" = $${p++}))`);
       params.push(personaId, personaId);
     }
-    // Only show conversations that have at least one real message
-    conditions.push(`(SELECT COUNT(*) FROM messages m WHERE m."conversationId" = c.id AND m.content != '[message-counted]') > 0`);
+    // NOTE: TCM 对话列表应该展示所有 tcm 对话，不应被"必须有消息"过滤。
+    // [message-counted] sentinel 只在 messages 维度排除。
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const offset = (page - 1) * pageSize;

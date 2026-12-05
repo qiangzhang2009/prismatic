@@ -9,8 +9,26 @@ import {
   upsertSession,
   isTrackingConfigured,
 } from '@/lib/tracking';
+import { RateLimiter, getClientIP } from '@/lib/rate-limit';
+
+// Tracking beacons are public (the SDK posts from the browser), but the
+// endpoint writes to the database on every call. Without a limit a single
+// client can flood the tracking tables. 120 events/minute per IP is far
+// above real usage — a page view fires a handful of events.
+const trackingRateLimiter = new RateLimiter({
+  limit: 120,
+  windowMs: 60 * 1000,
+});
 
 export async function POST(req: NextRequest) {
+  const ip = getClientIP(req.headers);
+  if (!trackingRateLimiter.check(ip)) {
+    return NextResponse.json(
+      { success: false, reason: 'rate limit exceeded' },
+      { status: 429 },
+    );
+  }
+
   try {
     const body = await req.json();
     const {

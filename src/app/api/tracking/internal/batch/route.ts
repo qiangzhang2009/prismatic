@@ -9,8 +9,28 @@ import {
   upsertSession,
   isTrackingConfigured,
 } from '@/lib/tracking';
+import { RateLimiter, getClientIP } from '@/lib/rate-limit';
+
+// A batch request writes N events, so it is limited more tightly than the
+// single-event endpoint. The SDK flushes a queue every few seconds, so 30
+// batches/minute (≈300 events/minute) leaves generous headroom.
+const batchRateLimiter = new RateLimiter({
+  limit: 30,
+  windowMs: 60 * 1000,
+});
+
+/** Upper bound on events per batch request. */
+const MAX_BATCH_SIZE = 200;
 
 export async function POST(req: NextRequest) {
+  const ip = getClientIP(req.headers);
+  if (!batchRateLimiter.check(ip)) {
+    return NextResponse.json(
+      { success: false, reason: 'rate limit exceeded', processed: 0 },
+      { status: 429 },
+    );
+  }
+
   try {
     const { events } = await req.json();
 
@@ -18,13 +38,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, processed: 0 });
     }
 
+    // Cap the batch so a single request cannot enqueue an unbounded amount of
+    // database writes.
+    const batch = events.slice(0, MAX_BATCH_SIZE);
+
     const configured = await isTrackingConfigured();
     if (!configured) {
       return NextResponse.json({ success: false, reason: 'not configured', processed: 0 }, { status: 200 });
     }
 
     let processed = 0;
-    for (const event of events) {
+    for (const event of batch) {
       try {
         const eventType = event.event_type;
         const visitorId = event.visitor_id || `v_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;

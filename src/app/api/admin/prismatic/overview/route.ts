@@ -7,8 +7,14 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getTrackingOverview, getTrackingFunnel, getTrackingTrend } from '@/lib/tracking';
+import { authenticateAdminRequest } from '@/lib/user-management';
 
 export async function GET(req: NextRequest) {
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+  }
+
   const { searchParams } = new URL(req.url);
   const days = parseInt(searchParams.get('days') || '7', 10);
 
@@ -37,10 +43,6 @@ export async function GET(req: NextRequest) {
     });
   } catch (error) {
     console.error('Admin Prismatic overview error:', error);
-    return NextResponse.json({
-      overview: { dau: 0, wau: 0, mau: 0, sessions: 0, avgSessionDuration: 0, totalEvents: 0, totalPersonas: 0, totalConversations: 0, avgConversationsPerVisitor: 0 },
-      funnel: [],
-      trend: [],
-    });
+    return NextResponse.json({ error: 'Failed to fetch overview' }, { status: 500 });
   }
 }

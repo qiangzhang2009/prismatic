@@ -14,9 +14,7 @@
  *   WECHAT_APP_SECRET  — from WeChat Open Platform
  */
 
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma } from '@/lib/prisma';
 
 interface WeChatTokenResponse {
   access_token: string;

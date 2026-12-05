@@ -4,12 +4,12 @@
  */
 
 import { getPool } from '@/lib/db-pool';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '@/lib/prisma';
 import type { SubscriptionPlan } from '@/lib/user-management';
 
-const globalForPrisma = globalThis as unknown as { prismaStats: PrismaClient | undefined };
-const prismaStats = globalForPrisma.prismaStats ?? new PrismaClient();
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prismaStats = prismaStats;
+// The shared Prisma singleton is used for the admin stats queries so the
+// application holds a single connection pool instead of one per module.
+const prismaStats = prisma;
 
 // ─── Daily limit constants ───────────────────────────────────────────────────
 

@@ -10,15 +10,14 @@
  * 5. Users can read, react to, and reply to guardian comments
  */
 
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
-import { PrismaClient } from '@prisma/client';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
+
 import { getTodayGuardians } from '@/lib/guardian';
 import { getPersonasByIds } from '@/lib/personas';
 import { createLLMProvider } from '@/lib/llm';
 import { COUNTRY_NAMES } from '@/lib/geo';
 import { nanoid } from 'nanoid';
-
-const prisma = new PrismaClient();
+import { prisma } from '@/lib/prisma';
 
 // ─── SQL helpers ──────────────────────────────────────────────────────────────
 
@@ -258,23 +257,26 @@ async function postGuardianComment(
 ): Promise<string | null> {
   if (!content || content.length < 10) return null;
 
-  const loc = getGuardianLocation(guardian.personaId);
-  try {
-    const created = await prisma.comment.create({
-      data: {
-        content,
-        nickname: guardian.personaNameZh,
-        avatarSeed: null,
-        type: replyToCommentId ? 'reply' : 'comment',
-        status: 'published',
-        geoCountryCode: loc.countryCode,
-        geoCountry: COUNTRY_NAMES[loc.countryCode] || loc.countryCode,
-        geoRegion: loc.region,
-        geoCity: loc.city,
-        parentId: replyToCommentId ?? null,
-        reactions: [],
-      },
-    });
+    const loc = getGuardianLocation(guardian.personaId);
+    try {
+      const created = await prisma.comment.create({
+        data: {
+          content,
+          nickname: guardian.personaNameZh,
+          avatarSeed: null,
+          type: replyToCommentId ? 'reply' : 'comment',
+          status: 'published',
+          // Marks the row as auto-generated so the community feed can keep
+          // guardian discussions separate from real visitor posts.
+          authorType: 'guardian',
+          geoCountryCode: loc.countryCode,
+          geoCountry: COUNTRY_NAMES[loc.countryCode] || loc.countryCode,
+          geoRegion: loc.region,
+          geoCity: loc.city,
+          parentId: replyToCommentId ?? null,
+          reactions: [],
+        },
+      });
     console.log(`[Guardian Discussion] Round ${round}: ${guardian.personaNameZh} → "${content.slice(0, 50)}..."`);
     return created.id;
   } catch (err) {

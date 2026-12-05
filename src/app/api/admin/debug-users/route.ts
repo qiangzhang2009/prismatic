@@ -4,12 +4,17 @@
 export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { neon } from '@/lib/db-pool';
+import { prisma } from '@/lib/prisma';
+import { authenticateAdminRequest } from '@/lib/user-management';
 
 export async function GET(req: NextRequest) {
+  // This endpoint exposes database topology and user records — admin only.
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId) {
+    return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+  }
+
   const dbUrl = process.env.DATABASE_URL || '';
   const maskedUrl = dbUrl.replace(/:[^:@]+@/, ':***@');
 

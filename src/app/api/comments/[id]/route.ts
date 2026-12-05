@@ -2,12 +2,12 @@
  * Comments API - GET, PATCH (admin actions) and DELETE
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
+
 import { authenticateRequest, authenticateAdminRequest } from '@/lib/user-management';
 import { PERSONAS } from '@/lib/personas';
 import { cookies } from 'next/headers';
-
-const prisma = new PrismaClient();
+import { summarizeReactions } from '@/lib/comment-reactions';
+import { prisma } from '@/lib/prisma';
 
 /**
  * GET /api/comments/[id] — Fetch a single comment (used for guardian reply polling)
@@ -27,19 +27,9 @@ export async function GET(
     const visitorId = cookieStore.get('prismatic-visitor')?.value || 'anonymous';
 
     // Build reactions map and userReaction
-    const counts: Record<string, number> = {};
-    let userReaction: string | null = null;
-    const rawReactions = comment.reactions as any[];
-    if (Array.isArray(rawReactions)) {
-      for (const r of rawReactions) {
-        if (r && typeof r === 'object' && typeof r.emoji === 'string') {
-          counts[r.emoji] = (counts[r.emoji] || 0) + 1;
-          if (r.visitorId === visitorId) {
-            userReaction = r.emoji;
-          }
-        }
-      }
-    }
+    // `reactions` may be stored as an array, an object, or a JSON string —
+    // normalizeReactions() handles all three shapes.
+    const { counts, userReaction, total } = summarizeReactions(comment.reactions, visitorId);
 
     const replyCount = await prisma.comment.count({
       where: { parentId: id, status: 'published' },
@@ -60,7 +50,7 @@ export async function GET(
         is_edited: comment.updatedAt.getTime() > comment.createdAt.getTime(),
         likes: 0,
         reactions: counts,
-        reactionCount: Object.values(counts).reduce((a: number, b: number) => a + b, 0),
+        reactionCount: total,
         userReaction,
         view_count: 0,
         report_count: 0,

@@ -9,7 +9,7 @@ import {
   MessageSquare, Send, ChevronDown, ChevronUp, Loader2, Sparkles,
   ThumbsUp, Heart, Smile, MoreHorizontal, Pin, Trash2, Edit3, Flag,
   Eye, Clock, TrendingUp, MessageCircle, Check, X,
-  Shield, ChevronLeft, CalendarDays, AtSign
+  Shield, ChevronLeft, CalendarDays, AtSign, Layers
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuthStore } from '@/lib/auth-store';
@@ -56,6 +56,7 @@ interface Comment {
   report_count: number;
   replyCount: number;
   personaSlug?: string | null;
+  authorType?: 'user' | 'guardian';
   personaInteractions?: PersonaInteraction[];
   // Guardian mention fields
   mentionedGuardianId?: string | null;
@@ -1349,6 +1350,10 @@ export function CommentsSection() {
   const [dateFilter, setDateFilter] = useState<string | null>(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [dateRangeLabel, setDateRangeLabel] = useState<string>('全部时间');
+  // Author filter: "all" shows both real visitors and guardian discussions.
+  // "user" shows only real visitor posts — this is the default so the community
+  // feed is not drowned out by auto-generated guardian content.
+  const [authorType, setAuthorType] = useState<'all' | 'user' | 'guardian'>('user');
   const [guardians, setGuardians] = useState<Array<{
     personaId: string;
     personaNameZh: string;
@@ -1378,8 +1383,14 @@ export function CommentsSection() {
     try {
       setLoading(true);
       const offset = pageNum * LIMIT;
-      const url = `/api/comments?limit=${LIMIT}&offset=${offset}&sort=${sort}${dateFilter ? `&date=${dateFilter}` : ''}`;
-      const res = await fetch(url);
+      const params = new URLSearchParams({
+        limit: String(LIMIT),
+        offset: String(offset),
+        sort,
+        authorType,
+      });
+      if (dateFilter) params.set('date', dateFilter);
+      const res = await fetch(`/api/comments?${params.toString()}`);
       if (!res.ok) throw new Error('Failed to fetch');
       const data = await res.json();
       if (reset) {
@@ -1396,10 +1407,11 @@ export function CommentsSection() {
     } finally {
       setLoading(false);
     }
-  }, [sort, dateFilter]);
+  }, [sort, dateFilter, authorType]);
 
   useEffect(() => {
-    // Fetch fresh data when sort or date changes — use shared callback to avoid double-fetch
+    // Fetch fresh data when sort / date / author filter changes — use shared
+    // callback to avoid a double-fetch.
     fetchComments(0, true);
 
     // Also fetch today's debate topic for community engagement hook
@@ -1420,7 +1432,7 @@ export function CommentsSection() {
       })
       .catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sort, dateFilter]); // intentionally omit fetchComments deps to avoid stale closures
+  }, [sort, dateFilter, authorType]); // intentionally omit fetchComments deps to avoid stale closures
 
   const loadMore = () => fetchComments(page + 1, false);
 
@@ -1960,6 +1972,33 @@ export function CommentsSection() {
                   </button>
                 );
               })}
+              {/* Author type filter — separates real visitor posts from
+                  auto-generated guardian discussions */}
+              <div className="flex items-center gap-1 ml-2 pl-2 border-l border-white/10">
+                {([
+                  { id: 'user', label: '用户留言', icon: MessageSquare },
+                  { id: 'guardian', label: '守望者讨论', icon: Sparkles },
+                  { id: 'all', label: '全部', icon: Layers },
+                ] as const).map(({ id, label, icon: Icon }) => {
+                  const isActive = authorType === id;
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => setAuthorType(id)}
+                      aria-pressed={isActive}
+                      className={cn(
+                        'px-3 py-1.5 rounded-lg text-xs transition-all flex items-center gap-1.5',
+                        isActive
+                          ? 'bg-prism-blue/20 text-prism-blue border border-prism-blue/30'
+                          : 'text-text-muted hover:bg-white/5 border border-transparent'
+                      )}
+                    >
+                      <Icon className="w-3 h-3" />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
               {/* Sort tabs */}
               <div className="flex items-center gap-1 ml-auto">
                 <button

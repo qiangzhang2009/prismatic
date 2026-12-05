@@ -3,7 +3,7 @@
  * POST /api/comments — Create a comment (open to everyone)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { prisma } from '@/lib/prisma';
 import { cookies } from 'next/headers';
 import { processCommentInteractions } from '@/lib/guardian-engine';
@@ -11,67 +11,19 @@ import { verifyJWTToken } from '@/lib/user-management';
 import { lookupIP, generateAvatarSeed, getAvatarUrl, COUNTRY_NAMES } from '@/lib/geo';
 import { extractGuardianMention } from '@/lib/guardian-mention';
 import { PERSONAS } from '@/lib/personas';
+import { RateLimiter, getClientIP } from '@/lib/rate-limit';
+import { summarizeReactions } from '@/lib/comment-reactions';
 
 // Node.js runtime: enables 60s timeout (vs Edge's ~10s limit).
 // This is critical for guardian LLM replies which can take 5-15s.
 export const runtime = 'nodejs';
 
-/**
- * Extract the real client IP from request headers.
- * Handles various proxy headers and returns the best available IP.
- */
-function getClientIP(req: NextRequest): string {
-  // Priority order: most reliable first
-  // 1. Cloudflare
-  const cfIP = req.headers.get('cf-connecting-ip');
-  if (cfIP && cfIP !== 'unknown') return cfIP;
-
-  // 2. Akamai / True-Client-IP
-  const trueClientIP = req.headers.get('true-client-ip');
-  if (trueClientIP && trueClientIP !== 'unknown') return trueClientIP;
-
-  // 3. X-Forwarded-For (may contain multiple IPs, first is original client)
-  const xForwardedFor = req.headers.get('x-forwarded-for');
-  if (xForwardedFor) {
-    // Take the first IP (original client), remove any port
-    const firstIP = xForwardedFor.split(',')[0].trim().split(':')[0];
-    if (firstIP && firstIP !== 'unknown' && firstIP !== '127.0.0.1') {
-      return firstIP;
-    }
-  }
-
-  // 4. X-Real-IP (Nginx)
-  const xRealIP = req.headers.get('x-real-ip');
-  if (xRealIP && xRealIP !== 'unknown') return xRealIP.split(':')[0];
-
-  // 5. X-Cluster-Client-IP (older proxies)
-  const clusterIP = req.headers.get('x-cluster-client-ip');
-  if (clusterIP && clusterIP !== 'unknown') return clusterIP.split(':')[0];
-
-  // 6. Forwarded header (newer standard)
-  const forwarded = req.headers.get('forwarded');
-  if (forwarded) {
-    const match = forwarded.match(/for=([^;]+)/);
-    if (match && match[1]) return match[1].replace(/[\[\]"]/g, '').split(':')[0];
-  }
-
-  return 'unknown';
-}
-
 const RATE_LIMIT = 10;
 const RATE_WINDOW = 60 * 1000;
-const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+const commentRateLimiter = new RateLimiter({ limit: RATE_LIMIT, windowMs: RATE_WINDOW });
 
 function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const record = rateLimitMap.get(ip);
-  if (!record || now > record.resetAt) {
-    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW });
-    return true;
-  }
-  if (record.count >= RATE_LIMIT) return false;
-  record.count++;
-  return true;
+  return commentRateLimiter.check(ip);
 }
 
 const ADJECTIVES = [
@@ -91,12 +43,31 @@ function randomNickname(): string {
   return `${adj}${animal}`;
 }
 
+/**
+ * Return the YYYY-MM-DD day *after* the given day.
+ *
+ * Used to build a half-open date range `[day 00:00:00, nextDay 00:00:00)` so
+ * that the whole day is covered without relying on sub-second precision.
+ */
+function nextDay(day: string): string {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
 // GET - List comments
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const limit = Math.min(parseInt(searchParams.get('limit') || '20'), 50);
-  const offset = parseInt(searchParams.get('offset') || '0');
+  const limit = Math.min(parseInt(searchParams.get('limit') || '20') || 20, 50);
+  const offset = Math.max(parseInt(searchParams.get('offset') || '0') || 0, 0);
   const sort = searchParams.get('sort') || 'latest';
+  // authorType filter: "user" | "guardian" | "all"
+  const authorType = searchParams.get('authorType') || 'all';
+  // Date filter: a single YYYY-MM-DD day (the date picker's granularity)
+  const date = searchParams.get('date');
+  // Inclusive lower bound / exclusive upper bound for a date range
+  const from = searchParams.get('from');
+  const to = searchParams.get('to');
 
   try {
     const cookieStore = await cookies();
@@ -110,7 +81,69 @@ export async function GET(req: NextRequest) {
     // eslint-disable-next-line
     const sql = neon(connectionString) as NeonQueryFunction<false, false>;
 
-    const rows = await sql`
+    // ── Build the WHERE clause ───────────────────────────────────────────────
+    // `sql` is a tagged template, so a raw fragment cannot be interpolated into
+    // the middle of it. We build a plain SQL condition string and pass the
+    // values as bound parameters ($1, $2, ...) via sql.unsafe().
+    const conditions: string[] = [
+      `c."status" = 'published'`,
+      `c."parentId" IS NULL`,
+    ];
+    const params: any[] = [];
+
+    if (authorType === 'user' || authorType === 'guardian') {
+      conditions.push(`c."authorType" = $${params.length + 1}`);
+      params.push(authorType);
+    }
+
+    // Date filtering: `date` = single day, `from`/`to` = inclusive range.
+    // Bounds are half-open: [start, end) with the end being the *next* day's
+    // midnight. Using `< 23:59:59.999` instead would silently drop rows in
+    // the final millisecond of the day.
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      conditions.push(`c."createdAt" >= $${params.length + 1}::timestamp`);
+      params.push(`${date} 00:00:00`);
+      conditions.push(`c."createdAt" < $${params.length + 1}::timestamp`);
+      params.push(nextDay(date));
+    } else {
+      if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+        conditions.push(`c."createdAt" >= $${params.length + 1}::timestamp`);
+        params.push(`${from} 00:00:00`);
+      }
+      if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+        conditions.push(`c."createdAt" < $${params.length + 1}::timestamp`);
+        params.push(nextDay(to));
+      }
+    }
+
+    const whereClause = conditions.join(' AND ');
+
+    // ── Ordering ─────────────────────────────────────────────────────────────
+    // "popular" must be sorted in SQL. Sorting in memory after LIMIT/OFFSET
+    // yields a wrong page (it sorts only the current page, not the full set).
+    //
+    // `reactions` is JSONB and may hold either an array of {emoji,visitorId}
+    // entries or an object mapping emoji -> count, so the reaction total is
+    // computed defensively to avoid jsonb_array_length() on a scalar.
+    const orderBy =
+      sort === 'popular'
+        ? `ORDER BY (
+             SELECT COALESCE(SUM(
+               CASE
+                 WHEN jsonb_typeof(r.reactions) = 'array' THEN jsonb_array_length(r.reactions)
+                 WHEN jsonb_typeof(r.reactions) = 'object' THEN (
+                   SELECT COALESCE(SUM(e.v::numeric), 0)
+                   FROM jsonb_each_text(r.reactions) AS e(k, v)
+                   WHERE e.v ~ '^[0-9]+$'
+                 )
+                 ELSE 0
+               END
+             ), 0) FROM comments r WHERE r.id = c.id
+           ) DESC, c."createdAt" DESC`
+        : `ORDER BY c."createdAt" DESC`;
+
+    const rows = await sql.unsafe(
+      `
       SELECT
         c.id,
         c.content,
@@ -125,6 +158,7 @@ export async function GET(req: NextRequest) {
         c."updatedAt",
         c.reactions,
         c."personaSlug",
+        c."authorType",
         c."mentionedGuardianId",
         c."mentionedGuardianReply",
         c."mentionedGuardianRepliedAt",
@@ -134,47 +168,27 @@ export async function GET(req: NextRequest) {
           WHERE r."parentId" = c.id AND r.status = 'published'
         ) AS reply_count
       FROM comments c
-      WHERE c.status = 'published' AND c."parentId" IS NULL
-      ORDER BY c."createdAt" DESC
-      LIMIT ${limit}
-      OFFSET ${offset}
-    `;
+      WHERE ${whereClause}
+      ${orderBy}
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+    `,
+      [...params, limit, offset]
+    );
 
-    const countRows = await sql`
-      SELECT COUNT(*) as total
-      FROM comments c
-      WHERE c.status = 'published' AND c."parentId" IS NULL
-    `;
+    const countRows = await sql.unsafe(
+      `SELECT COUNT(*) as total FROM comments c WHERE ${whereClause}`,
+      params
+    );
 
-    const total = Number(countRows[0]?.total ?? 0);
+    const total = Number((countRows[0] as any)?.total ?? 0);
 
     const processedComments = [];
     for (let i = 0; i < rows.length; i++) {
       const c = rows[i] as any;
-      const counts: Record<string, number> = {};
-      let userReaction: string | null = null;
-
-      const rawReactions = c.reactions;
-      if (Array.isArray(rawReactions)) {
-        for (let j = 0; j < rawReactions.length; j++) {
-          const r = rawReactions[j] as any;
-          if (r && typeof r === 'object' && typeof r.emoji === 'string') {
-            const emoji = r.emoji;
-            counts[emoji] = (counts[emoji] || 0) + 1;
-            if (r.visitorId === visitorId) {
-              userReaction = emoji;
-            }
-          }
-        }
-      } else if (rawReactions && typeof rawReactions === 'object') {
-        const entries = Object.entries(rawReactions);
-        for (let j = 0; j < entries.length; j++) {
-          const [emoji, count] = entries[j];
-          if (typeof emoji === 'string') {
-            counts[emoji] = Number(count) || 0;
-          }
-        }
-      }
+      const { counts, userReaction, total: reactionTotal } = summarizeReactions(
+        c.reactions,
+        visitorId
+      );
 
       const geoCountry = COUNTRY_NAMES[c.geoCountryCode || ''] || c.geoCountry || '';
       const location = [geoCountry, c.geoRegion, c.geoCity].filter(Boolean).join(' · ') || null;
@@ -194,12 +208,13 @@ export async function GET(req: NextRequest) {
         is_edited: false,
         likes: 0,
         reactions: counts,
-        reactionCount: Object.values(counts).reduce((a: number, b: number) => a + b, 0),
+        reactionCount: reactionTotal,
         userReaction,
         view_count: 0,
         report_count: 0,
         replyCount: Number(c.reply_count ?? 0),
         personaSlug: c.personaSlug,
+        authorType: c.authorType || 'user',
         mentionedGuardianId: c.mentionedGuardianId ?? null,
         mentionedGuardianReply: c.mentionedGuardianReply ?? null,
         mentionedGuardianRepliedAt: c.mentionedGuardianRepliedAt
@@ -213,17 +228,14 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    if (sort === 'popular') {
-      processedComments.sort((a: any, b: any) => {
-        if (b.reactionCount !== a.reactionCount) return b.reactionCount - a.reactionCount;
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-      });
-    }
+    // NOTE: "popular" ordering is handled in SQL (see orderBy above). Sorting
+    // here would only reorder the current page, producing incorrect pagination.
 
     return NextResponse.json({
       comments: processedComments,
       total,
       hasMore: offset + limit < total,
+      authorType,
     });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
@@ -234,7 +246,7 @@ export async function GET(req: NextRequest) {
 
 // POST - Create comment
 export async function POST(req: NextRequest) {
-  const ip = getClientIP(req);
+  const ip = getClientIP(req.headers);
 
   if (!checkRateLimit(ip)) {
     return NextResponse.json(
@@ -337,6 +349,9 @@ export async function POST(req: NextRequest) {
         type: parentId ? 'reply' : 'comment',
         personaSlug: personaSlug || null,
         status: 'published',
+        // Real visitor posts are always "user"; the guardian engine writes
+        // "guardian" rows into its own path.
+        authorType: 'user',
         reactions: [],
         mentionedGuardianId,
       },
@@ -380,6 +395,7 @@ export async function POST(req: NextRequest) {
               report_count: 0,
               replyCount: 0,
               personaSlug: newComment.personaSlug,
+              authorType: 'user',
               mentionedGuardianId,
               mentionedGuardianReply: result.reply,
               mentionedGuardianRepliedAt: new Date().toISOString(),
@@ -412,6 +428,7 @@ export async function POST(req: NextRequest) {
               report_count: 0,
               replyCount: 0,
               personaSlug: newComment.personaSlug,
+              authorType: 'user',
               mentionedGuardianId,
               mentionedGuardianReply: null,
               mentionedGuardianRepliedAt: null,
@@ -452,6 +469,7 @@ export async function POST(req: NextRequest) {
             report_count: 0,
             replyCount: 0,
             personaSlug: newComment.personaSlug,
+            authorType: 'user',
             mentionedGuardianId,
             mentionedGuardianReply: result.reply,
             mentionedGuardianRepliedAt: new Date().toISOString(),
@@ -484,6 +502,7 @@ export async function POST(req: NextRequest) {
             report_count: 0,
             replyCount: 0,
             personaSlug: newComment.personaSlug,
+            authorType: 'user',
             mentionedGuardianId,
             mentionedGuardianReply: null,
             mentionedGuardianRepliedAt: null,
@@ -518,6 +537,7 @@ export async function POST(req: NextRequest) {
         report_count: 0,
         replyCount: 0,
         personaSlug: newComment.personaSlug,
+        authorType: 'user',
         mentionedGuardianId,
         mentionedGuardianReply: null,   // will be picked up by frontend polling
         mentionedGuardianRepliedAt: null,

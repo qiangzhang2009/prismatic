@@ -10,7 +10,7 @@ export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 
 function getPool() {
   const url = process.env.DATABASE_URL;
@@ -54,8 +54,9 @@ export async function GET(req: NextRequest) {
     } else if (billingMode === 'B') {
       conditions.push(`(u."apiKeyEncrypted" IS NULL OR u."apiKeyStatus" != 'valid')`);
     }
-    // Only count conversations that have actual messages (excluding [message-counted] sentinel)
-    conditions.push(`(SELECT COUNT(*) FROM messages m WHERE m."conversationId" = c.id AND m.content != '[message-counted]') > 0`);
+    // NOTE: "总对话数" 应该统计所有 conversations（包括空对话）。
+    // [message-counted] sentinel 只在 messages 维度排除，**不**应该用作 conversations 存在性过滤。
+    // 保留这个过滤会让 totalConversations=0（当所有对话都还没消息时），这是错误的。
 
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
