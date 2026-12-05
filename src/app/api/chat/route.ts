@@ -27,6 +27,7 @@ import { getPool } from '@/lib/db-pool';
 import { safeLLMCall, type SafeLLMResult } from '@/lib/llm-safe';
 import { checkUserPoints, deductPoints } from '@/lib/points-service';
 import { resolveBillingMode } from '@/lib/billing/engine';
+import { estimateTokenCost } from '@/lib/token-cost';
 
 export const runtime = 'nodejs';
 
@@ -306,47 +307,7 @@ export async function persistConversation(
   }
 }
 
-/**
- * 计算单个 LLM 调用的 token 使用和成本。
- *
- * 2026-05-16 修正：
- * - deepseek-v4-flash Input=0.27 CNY/1M → 实际应为 ¥1.00/1M（无缓存）
- *   因 Prompt Cache 平均命中率约 70%，综合 input 成本约 ¥0.30/1M，取 0.00030
- * - deepseek-chat (v3) Input=0.27 CNY/1M，Output=0.27 CNY/1M
- * - 旧代码 0.00027 仅是估算的 27%，导致页面显示的 API 成本严重偏低
- *   （实际成本约为显示值的 3.7 倍）
- */
-export function estimateTokenCost(model: string, inputTokens: number, outputTokens: number): { tokensInput: number; tokensOutput: number; cost: number } {
-  // DeepSeek 官方定价（2026年）: Input ¥1.00/1M, Output ¥2.00/1M
-  // https://api-docs.deepseek.com/quick_start/pricing
-  // Flash 模型含 Prompt Cache，综合实测 input 成本约 ¥0.30/1M
-  const inputCostPer1k: Record<string, number> = {
-    'deepseek-v4-flash': 0.00030,  // ¥0.30/1M，综合了缓存命中率的实测值
-    'deepseek-v4-pro': 0.00100,     // ¥1.00/1M（无缓存）
-    'deepseek-chat': 0.00027,       // V3: ¥0.27/1M（含缓存优惠）
-    'gpt-4o': 0.03000,
-    'claude-sonnet-4-20250514': 0.03000,
-  };
-  const outputCostPer1k: Record<string, number> = {
-    'deepseek-v4-flash': 0.00200,   // ¥2.00/1M
-    'deepseek-v4-pro': 0.00600,     // ¥6.00/1M
-    'deepseek-chat': 0.00027,       // V3: ¥0.27/1M
-    'gpt-4o': 0.06000,
-    'claude-sonnet-4-20250514': 0.15000,
-  };
-
-  const inputRate = inputCostPer1k[model] || 0.01;
-  const outputRate = outputCostPer1k[model] || 0.01;
-
-  const inputCost = (inputTokens / 1000) * inputRate;
-  const outputCost = (outputTokens / 1000) * outputRate;
-
-  return {
-    tokensInput: inputTokens,
-    tokensOutput: outputTokens,
-    cost: inputCost + outputCost,
-  };
-}
+export { estimateTokenCost } from '@/lib/token-cost';
 
 async function llmChat(
   _llm: { chat: (opts: any) => Promise<LLMResponse> },

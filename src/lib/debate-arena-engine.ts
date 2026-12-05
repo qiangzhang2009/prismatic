@@ -496,30 +496,58 @@ export async function submitTopicSuggestion(
  *
  * 策略：空内容 → 指数退避重试 → 仍失败则抛出，绝不把空串当作有效发言写入。
  */
+/**
+ * 重试时累计消耗的 token 上限。
+ *
+ * 背景（2026-12-05 风险修复）：原本空内容重试没有总量约束。若模型持续
+ * 返回空内容（例如推理模型把 max_tokens 全部消耗在 reasoning 上），最坏
+ * 情况会重试 maxAttempts 次 × maxTokens —— 例如 3 × 600 = 1800 token
+ * 全部无效消耗。
+ *
+ * 现在加上累计预算封顶：一旦本次调用链累计消耗超过预算，直接停止重试
+ * 并抛出错误，避免「空内容 → 重试 → 再空内容」形成成本放大器。
+ */
+const RETRY_TOKEN_BUDGET = 2400;
+
 async function chatWithNonEmptyContent(
   llm: ReturnType<typeof createLLMProvider>,
   options: Parameters<ReturnType<typeof createLLMProvider>['chat']>[0],
   maxAttempts = 3
 ): Promise<{ content: string; finishReason?: string }> {
   let lastError: Error | null = null;
+  let tokensSpent = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // 预算封顶检查：已超预算就不再消耗，直接失败
+    if (tokensSpent >= RETRY_TOKEN_BUDGET) {
+      console.error(
+        `[debate] 重试预算耗尽（已消耗 ${tokensSpent} tokens / 上限 ${RETRY_TOKEN_BUDGET}），放弃剩余 ${maxAttempts - attempt + 1} 次尝试`
+      );
+      throw lastError ?? new Error(`[debate] LLM 重试预算耗尽（${tokensSpent} tokens）`);
+    }
+
     try {
       const result = await llm.chat(options);
       const content = (result.content ?? '').trim();
+
+      // 累计本次调用的真实消耗（usage 缺失时按 maxTokens 估算，宁可高估）
+      const used = result.usage
+        ? (result.usage.totalTokens ?? (result.usage.promptTokens ?? 0) + (result.usage.completionTokens ?? 0))
+        : (options.maxTokens ?? 0);
+      tokensSpent += used;
 
       if (content) {
         return { content: result.content, finishReason: result.finishReason };
       }
 
       lastError = new Error(
-        `[debate] LLM 返回空内容 (attempt ${attempt}/${maxAttempts}, finish_reason=${result.finishReason ?? 'unknown'})`
+        `[debate] LLM 返回空内容 (attempt ${attempt}/${maxAttempts}, finish_reason=${result.finishReason ?? 'unknown'}, tokens=${tokensSpent})`
       );
       console.warn(lastError.message);
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       console.warn(
-        `[debate] LLM 调用失败 (attempt ${attempt}/${maxAttempts}):`,
+        `[debate] LLM 调用失败 (attempt ${attempt}/${maxAttempts}, tokens=${tokensSpent}):`,
         lastError.message
       );
     }

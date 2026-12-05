@@ -37,6 +37,78 @@ export interface LLMProvider {
   chatStream?(options: LLMOptions): AsyncGenerator<string, void, unknown>;
 }
 
+// ─── Global Token Budget Tracker ──────────────────────────────────────────────
+
+/**
+ * 全进程 token 预算追踪器。
+ *
+ * 背景（2026-12-05 风险修复）：批量蒸馏（scripts/batch-distill-all.ts）
+ * 会对每个 persona 触发数十次 LLM 调用，每个 persona 内部又有
+ * 重试（MAX_RETRIES=3）。一旦语料规模或并发调大，消耗会成倍放大，
+ * 且没有任何硬性上限 —— 只能等 DeepSeek 账户余额告警。
+ *
+ * 现在提供进程级预算：设置上限后，超预算的调用会被直接拒绝，
+ * 让批处理提前停下（而不是烧完预算后才发现）。
+ *
+ * 通过环境变量配置：
+ *   LLM_TOKEN_BUDGET=2000000   # 本次进程的 token 上限（不设则不限制）
+ *
+ * 仅对离线批处理脚本有意义；线上 serverless 每次调用是新进程，
+ * 天然受 llm-safe 的 per-user 月度预算守卫约束。
+ */
+const GLOBAL_TOKEN_BUDGET = (() => {
+  const raw = process.env.LLM_TOKEN_BUDGET;
+  if (!raw) return 0; // 0 = 不限制
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+})();
+
+let globalTokensSpent = 0;
+
+export interface TokenBudgetStatus {
+  spent: number;
+  budget: number;
+  remaining: number;
+  exceeded: boolean;
+}
+
+export function getTokenBudgetStatus(): TokenBudgetStatus {
+  const budget = GLOBAL_TOKEN_BUDGET;
+  const spent = globalTokensSpent;
+  return {
+    spent,
+    budget,
+    remaining: budget > 0 ? Math.max(0, budget - spent) : Infinity,
+    exceeded: budget > 0 && spent >= budget,
+  };
+}
+
+export function resetTokenBudget(): void {
+  globalTokensSpent = 0;
+}
+
+/** 累计 token 用量（供 provider 在每次调用后上报）。 */
+export function recordTokenUsage(tokens: number): void {
+  if (!Number.isFinite(tokens) || tokens <= 0) return;
+  globalTokensSpent += tokens;
+}
+
+/**
+ * 检查预算是否已耗尽。耗尽时抛出可识别的错误。
+ * 在发起请求**之前**调用，避免浪费一次请求。
+ */
+export function assertTokenBudget(): void {
+  if (GLOBAL_TOKEN_BUDGET <= 0) return;
+  if (globalTokensSpent >= GLOBAL_TOKEN_BUDGET) {
+    const err = new Error(
+      `[llm-budget] token 预算耗尽：已消耗 ${globalTokensSpent} / 上限 ${GLOBAL_TOKEN_BUDGET}，拒绝新的 LLM 调用`
+    );
+    (err as any).tokenBudgetExceeded = true;
+    throw err;
+  }
+}
+
+
 // ─── OpenAI Provider ──────────────────────────────────────────────────────
 
 export class OpenAIProvider implements LLMProvider {
@@ -49,6 +121,9 @@ export class OpenAIProvider implements LLMProvider {
   }
 
   async chat(options: LLMOptions): Promise<LLMResponse> {
+    // 预算检查（放在请求前，避免浪费一次调用）
+    assertTokenBudget();
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60000);
 
@@ -76,6 +151,9 @@ export class OpenAIProvider implements LLMProvider {
       }
 
       const data = await response.json();
+
+      // 计入全局 token 预算
+      recordTokenUsage(data.usage?.total_tokens ?? 0);
 
       return {
         content: data.choices[0]?.message?.content ?? '',
@@ -155,6 +233,9 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   async chat(options: LLMOptions): Promise<LLMResponse> {
+    // 预算检查（放在请求前，避免浪费一次调用）
+    assertTokenBudget();
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60000);
 
@@ -191,6 +272,9 @@ export class AnthropicProvider implements LLMProvider {
       }
 
       const data = await response.json();
+
+      // 计入全局 token 预算
+      recordTokenUsage((data.usage?.input_tokens ?? 0) + (data.usage?.output_tokens ?? 0));
 
       return {
         content: data.content?.[0]?.text ?? '',
@@ -295,6 +379,9 @@ export class DeepSeekProvider implements LLMProvider {
   }
 
   async chat(options: LLMOptions): Promise<LLMResponse> {
+    // 预算检查（放在请求前，避免浪费一次调用）
+    assertTokenBudget();
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60000);
 
@@ -338,11 +425,16 @@ export class DeepSeekProvider implements LLMProvider {
       if (!content.trim()) {
         const err = new Error(
           `[DeepSeekProvider] 返回空内容 (finish_reason=${finishReason ?? 'unknown'}, ` +
-            `completion_tokens=${data.usage?.completion_tokens ?? 'n/a'})`
+          `completion_tokens=${data.usage?.completion_tokens ?? 'n/a'})`
         );
         (err as any).retryable = true;
+        // 空内容同样消耗了 token（推理被截断），计入预算
+        recordTokenUsage(data.usage?.total_tokens ?? 0);
         throw err;
       }
+
+      // 计入全局 token 预算
+      recordTokenUsage(data.usage?.total_tokens ?? 0);
 
       return {
         content,

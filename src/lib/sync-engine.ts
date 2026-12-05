@@ -29,6 +29,7 @@
 import { prisma } from '@/lib/prisma';
 import { nanoid } from 'nanoid';
 import crypto from 'crypto';
+import { estimateTokenCost, estimateTokensFromText } from '@/lib/token-cost';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -57,6 +58,13 @@ export interface SyncMessage {
   content: string;
   personaId?: string;
   timestamp: string;
+  /**
+   * 真实 token 用量（客户端若持有 API usage 则回传）。
+   * 缺省时服务端按字符数估算，保证预算守卫始终有可用数值。
+   */
+  tokensInput?: number;
+  tokensOutput?: number;
+  apiCost?: number;
 }
 
 export interface SyncRequest {
@@ -687,6 +695,57 @@ async function upsertLocalConversation(
   }
 }
 
+/**
+ * 计算同步消息的 token 用量与成本。
+ *
+ * 背景（2026-12-05 修复）：此前同步路径（createServerConversation /
+ * updateServerConversation）只写 messageCount，完全不写 totalTokens /
+ * totalCost / tokensInput / tokensOutput。导致：
+ *   1. conversations.totalTokens 恒为 0
+ *   2. llm-safe 的预算守卫 `SUM("totalTokens")` 永远算作 0
+ *      → FREE 用户的 50,000 token/月上限形同虚设
+ *   3. 管理后台的 Token 成本分析显示为 0（失真）
+ *
+ * 现在优先使用客户端回传的真实 usage；缺省时按字符数保守估算。
+ */
+function computeSyncTokenUsage(messages: SyncMessage[]): {
+  tokensInput: number;
+  tokensOutput: number;
+  totalTokens: number;
+  totalCost: number;
+} {
+  let tokensInput = 0;
+  let tokensOutput = 0;
+  let totalCost = 0;
+
+  for (const msg of messages) {
+    if (msg.tokensInput != null || msg.tokensOutput != null) {
+      // 客户端持有真实 usage —— 直接采信
+      const tin = msg.tokensInput ?? 0;
+      const tout = msg.tokensOutput ?? 0;
+      tokensInput += tin;
+      tokensOutput += tout;
+      totalCost += msg.apiCost ?? estimateTokenCost('deepseek-v4-flash', tin, tout).cost;
+    } else {
+      // 无 usage —— 按内容长度估算。user 消息计为输入，agent 消息计为输出。
+      const estimated = estimateTokensFromText(msg.content || '');
+      if (msg.role === 'user') {
+        tokensInput += estimated;
+      } else {
+        tokensOutput += estimated;
+      }
+      totalCost += estimateTokenCost('deepseek-v4-flash', 0, estimated).cost;
+    }
+  }
+
+  return {
+    tokensInput,
+    tokensOutput,
+    totalTokens: tokensInput + tokensOutput,
+    totalCost,
+  };
+}
+
 async function createServerConversation(
   conversationKey: string,
   personaIds: string[],
@@ -702,6 +761,9 @@ async function createServerConversation(
   // Deterministic conversation ID: same user + same personas = same ID
   const conversationId = buildConversationId(device.userId, personaIds);
 
+  // Token 用量：优先真实 usage，缺省按内容估算（见 computeSyncTokenUsage 注释）
+  const usage = computeSyncTokenUsage(messages);
+
   // Create the conversation (upsert — idempotent)
   await prisma.conversation.upsert({
     where: { id: conversationId },
@@ -716,6 +778,8 @@ async function createServerConversation(
       archived: false,
       tags: tags || [],
       messageCount: messages.length,
+      totalTokens: usage.totalTokens,
+      totalCost: usage.totalCost,
       deviceIds: [device.id],
       lastSyncedAt: new Date(),
       updatedAt: messages.length > 0
@@ -725,6 +789,8 @@ async function createServerConversation(
     update: {
       // Already exists — update stats
       messageCount: messages.length,
+      totalTokens: usage.totalTokens,
+      totalCost: usage.totalCost,
       updatedAt: messages.length > 0
         ? (messages[messages.length - 1].timestamp ? new Date(messages[messages.length - 1].timestamp as string) : new Date())
         : new Date(),
@@ -737,6 +803,9 @@ async function createServerConversation(
     // This fixes the duplicate message bug where the same message sent twice
     // (e.g. via both /api/chat and sync push) would get different IDs and slip through.
     const msgId = msg.id || nanoid();
+    const hasUsage = msg.tokensInput != null || msg.tokensOutput != null;
+    const estimated = hasUsage ? 0 : estimateTokensFromText(msg.content || '');
+    const isUser = msg.role === 'user';
     return {
       id: msgId,
       conversationId,
@@ -745,6 +814,9 @@ async function createServerConversation(
       content: msg.content,
       personaId: msg.personaId || null,
       source: 'web',
+      tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
+      tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
+      apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
       createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
     };
   });
@@ -765,9 +837,15 @@ async function updateServerConversation(
   lastMessageAt: string,
   userId: string
 ): Promise<void> {
+  // Token 用量：与 createServerConversation 保持一致（见 computeSyncTokenUsage 注释）
+  const usage = computeSyncTokenUsage(messages);
+
   // Upsert messages — reuse existing message IDs so skipDuplicates can detect duplicates
   const messageRecords = messages.map(msg => {
     const msgId = msg.id || nanoid();
+    const hasUsage = msg.tokensInput != null || msg.tokensOutput != null;
+    const estimated = hasUsage ? 0 : estimateTokensFromText(msg.content || '');
+    const isUser = msg.role === 'user';
     return {
       id: msgId,
       conversationId,
@@ -776,6 +854,9 @@ async function updateServerConversation(
       content: msg.content,
       personaId: msg.personaId || null,
       source: 'web',
+      tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
+      tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
+      apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
       createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
     };
   });
@@ -789,10 +870,20 @@ async function updateServerConversation(
 
   // Update conversation stats
   const totalMessages = await prisma.message.count({ where: { conversationId } });
+
+  // 聚合该会话内所有消息的真实 token（而不是只加本次同步的增量），
+  // 否则增量同步会反复覆盖掉历史累计值。
+  const agg = await prisma.message.aggregate({
+    where: { conversationId },
+    _sum: { tokensInput: true, tokensOutput: true, apiCost: true },
+  });
+
   await prisma.conversation.update({
     where: { id: conversationId },
     data: {
       messageCount: totalMessages,
+      totalTokens: (agg._sum.tokensInput ?? 0) + (agg._sum.tokensOutput ?? 0),
+      totalCost: agg._sum.apiCost ?? 0,
       updatedAt: lastMessageAt ? new Date(lastMessageAt) : new Date(),
     },
   });
@@ -944,9 +1035,19 @@ export async function resolveConflict(
 
       // Update conversation stats
       const totalMessages = await prisma.message.count({ where: { conversationId: syncedConvId } });
+      // 聚合全部消息的真实 token（与 updateServerConversation 保持一致）
+      const agg = await prisma.message.aggregate({
+        where: { conversationId: syncedConvId },
+        _sum: { tokensInput: true, tokensOutput: true, apiCost: true },
+      });
       await prisma.conversation.update({
         where: { id: syncedConvId },
-        data: { messageCount: totalMessages, updatedAt: resolvedAt },
+        data: {
+          messageCount: totalMessages,
+          totalTokens: (agg._sum.tokensInput ?? 0) + (agg._sum.tokensOutput ?? 0),
+          totalCost: agg._sum.apiCost ?? 0,
+          updatedAt: resolvedAt,
+        },
       });
     }
 
@@ -964,20 +1065,41 @@ export async function resolveConflict(
     }))?.syncedConversationId;
 
     if (syncedConvId && resolvedMessages) {
-      const toInsert = resolvedMessages.map(m => ({
-        id: m.id || nanoid(),
-        conversationId: syncedConvId,
-        userId,
-        role: (m.role as string) === 'agent' ? 'assistant' : m.role as string,
-        content: m.content,
-        personaId: m.personaId || null,
-        source: 'web',
-        createdAt: m.timestamp ? new Date(m.timestamp) : new Date(),
-      }));
+      const toInsert = resolvedMessages.map(m => {
+        const hasUsage = m.tokensInput != null || m.tokensOutput != null;
+        const estimated = hasUsage ? 0 : estimateTokensFromText(m.content || '');
+        const isUser = m.role === 'user';
+        return {
+          id: m.id || nanoid(),
+          conversationId: syncedConvId,
+          userId,
+          role: (m.role as string) === 'agent' ? 'assistant' : m.role as string,
+          content: m.content,
+          personaId: m.personaId || null,
+          source: 'web',
+          tokensInput: m.tokensInput ?? (isUser ? estimated : 0),
+          tokensOutput: m.tokensOutput ?? (isUser ? 0 : estimated),
+          apiCost: m.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+          createdAt: m.timestamp ? new Date(m.timestamp) : new Date(),
+        };
+      });
 
       if (toInsert.length > 0) {
         await prisma.message.createMany({ data: toInsert, skipDuplicates: true });
       }
+
+      // 同步会话的累计 token（与 updateServerConversation 保持一致）
+      const agg = await prisma.message.aggregate({
+        where: { conversationId: syncedConvId },
+        _sum: { tokensInput: true, tokensOutput: true, apiCost: true },
+      });
+      await prisma.conversation.update({
+        where: { id: syncedConvId },
+        data: {
+          totalTokens: (agg._sum.tokensInput ?? 0) + (agg._sum.tokensOutput ?? 0),
+          totalCost: agg._sum.apiCost ?? 0,
+        },
+      });
     }
 
     await prisma.syncConflict.update({
@@ -1032,25 +1154,41 @@ export async function migrateVisitorConversations(
         const existingIds = new Set(existing.messages.map(m => m.id));
         const newMessages = snapshot.messages
           .filter(m => !existingIds.has(m.id))
-          .map(msg => ({
-            id: msg.id || nanoid(),
-            conversationId: existing.id,
-            userId,
-            role: (msg.role as string) === 'agent' ? 'assistant' : msg.role,
-            content: msg.content,
-            personaId: msg.personaId || null,
-            source: 'web',
-            createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
-          }));
+          .map(msg => {
+            const hasUsage = msg.tokensInput != null || msg.tokensOutput != null;
+            const estimated = hasUsage ? 0 : estimateTokensFromText(msg.content || '');
+            const isUser = msg.role === 'user';
+            return {
+              id: msg.id || nanoid(),
+              conversationId: existing.id,
+              userId,
+              role: (msg.role as string) === 'agent' ? 'assistant' : msg.role,
+              content: msg.content,
+              personaId: msg.personaId || null,
+              source: 'web',
+              tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
+              tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
+              apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+              createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
+            };
+          });
 
         if (newMessages.length > 0) {
           await prisma.message.createMany({ data: newMessages, skipDuplicates: true });
         }
 
+        // 聚合全部消息的真实 token（与 updateServerConversation 保持一致）
+        const agg = await prisma.message.aggregate({
+          where: { conversationId: existing.id },
+          _sum: { tokensInput: true, tokensOutput: true, apiCost: true },
+        });
+
         await prisma.conversation.update({
           where: { id: existing.id },
           data: {
             messageCount: existing.messages.length + newMessages.length,
+            totalTokens: (agg._sum.tokensInput ?? 0) + (agg._sum.tokensOutput ?? 0),
+            totalCost: agg._sum.apiCost ?? 0,
             title: snapshot.title || existing.title || null,
           },
         });

@@ -526,8 +526,24 @@ ${sample}
 ${focusHint}
 请严格按上述 JSON Schema 输出，chineseAdaptation 字段请给出具体的3个可操作建议。`;
 
+  // 模型选择（2026-12-05 成本优化）
+  //
+  // 实测对比（同一真实语料，2502 字符）：
+  //   deepseek-v4-pro   → ¥0.003483/次，输出全中文
+  //   deepseek-v4-flash → ¥0.001096/次，输出中英混杂（tone 字段会返回英文）
+  //
+  // 关键差异不在 JSON 完整性（两者都能输出完整 Schema），而在**语言纯度**：
+  // flash 的 tone / speakingStyle 等自由文本字段会夹带英文（如
+  // "casual, direct, pragmatic, slightly cynical"），而 chineseAdaptation
+  // 是中文化适配的核心字段，必须全中文。
+  //
+  // 因此：
+  //   - 目标是中文 → 用 v4-pro（¥6/1M 输出，比 flash 贵 3 倍，但语言纯度必需）
+  //   - 目标是英文 → 用 v4-flash（省 69%，英文场景无语言纯度问题）
+  const model = targetLang === 'zh-CN' ? 'deepseek-v4-pro' : 'deepseek-v4-flash';
+
   const response = await llm.chat({
-      model: 'deepseek-v4-pro',
+    model,
     messages: [
       { role: 'system', content: CACHED_EXPRESSION_SYSTEM },
       { role: 'user', content: userPrompt },

@@ -38,30 +38,135 @@ interface CircuitBreakerState {
 const CIRCUIT_FAILURE_THRESHOLD = 3;     // open after 3 consecutive failures
 const CIRCUIT_COOLDOWN_MS = 30_000;    // 30s cooldown before retry
 
+/**
+ * 本地快速路径状态。
+ *
+ * 2026-12-05 修复：此前熔断状态**只存在内存里**，而 Vercel 每个函数实例
+ * 是独立进程 —— 熔断器在多实例下形同虚设：100 个并发请求各自看到
+ * "未熔断"，全部打向 DeepSeek，成本与雪崩风险同时放大。
+ *
+ * 现在改为「内存快路径 + DB 共享真相」：
+ *   - 内存状态仍用于避免同实例内的重复探测（零延迟）
+ *   - 真正的熔断决策写入 DB，所有实例共享
+ *   - 读取时以 DB 为准；DB 不可用时降级为纯内存判断（fail-safe）
+ */
 const circuitBreakers: Record<ProviderName, CircuitBreakerState> = {
   deepseek: { failures: 0, lastFailure: 0, isOpen: false },
   anthropic: { failures: 0, lastFailure: 0, isOpen: false },
   openai: { failures: 0, lastFailure: 0, isOpen: false },
 };
 
+/** 熔断状态的 DB 缓存时间 —— 太短则 DB 压力大，太长则熔断恢复慢 */
+const CIRCUIT_DB_TTL_MS = 5_000;
+
+/** 各实例本地的 DB 快照，避免每次请求都打 DB */
+const circuitDbCache: Record<ProviderName, { state: CircuitBreakerState; at: number }> = {
+  deepseek: { state: { failures: 0, lastFailure: 0, isOpen: false }, at: 0 },
+  anthropic: { state: { failures: 0, lastFailure: 0, isOpen: false }, at: 0 },
+  openai: { state: { failures: 0, lastFailure: 0, isOpen: false }, at: 0 },
+};
+
+/**
+ * 从数据库读取共享的熔断状态。
+ * DB 不可用时返回 null（调用方降级为纯内存判断）。
+ */
+async function readCircuitState(provider: ProviderName): Promise<CircuitBreakerState | null> {
+  try {
+    const sql = neon(process.env.DATABASE_URL!);
+    const rows = await sql`
+      SELECT failures, "lastFailure", "isOpen"
+      FROM llm_circuit_breakers
+      WHERE provider = ${provider}
+      LIMIT 1
+    `;
+    const r = rows[0] as any;
+    if (!r) return null;
+    return {
+      failures: Number(r.failures ?? 0),
+      lastFailure: Number(r.lastFailure ?? 0),
+      isOpen: Boolean(r.isOpen),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 将熔断状态写入数据库，供所有实例共享。 */
+async function writeCircuitState(provider: ProviderName, state: CircuitBreakerState): Promise<void> {
+  try {
+    const sql = neon(process.env.DATABASE_URL!);
+    await sql`
+      INSERT INTO llm_circuit_breakers (provider, failures, "lastFailure", "isOpen", "updatedAt")
+      VALUES (${provider}, ${state.failures}, ${state.lastFailure}, ${state.isOpen}, NOW())
+      ON CONFLICT (provider) DO UPDATE SET
+        failures = EXCLUDED.failures,
+        "lastFailure" = EXCLUDED."lastFailure",
+        "isOpen" = EXCLUDED."isOpen",
+        "updatedAt" = NOW()
+    `;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[circuit-breaker] 写入 DB 状态失败 (${provider}): ${msg} — 降级为实例内状态`);
+  }
+}
+
 function tripCircuit(provider: ProviderName): void {
-  circuitBreakers[provider].failures++;
-  circuitBreakers[provider].lastFailure = Date.now();
-  circuitBreakers[provider].isOpen = true;
-  console.warn(`[circuit-breaker] OPEN for ${provider} after ${circuitBreakers[provider].failures} failures`);
+  const cb = circuitBreakers[provider];
+  cb.failures++;
+  cb.lastFailure = Date.now();
+  // 连续失败达到阈值才真正开闸 —— 单次失败（网络抖动）不应阻断全部流量
+  if (cb.failures >= CIRCUIT_FAILURE_THRESHOLD) {
+    cb.isOpen = true;
+    console.warn(`[circuit-breaker] OPEN for ${provider} after ${cb.failures} failures`);
+  } else {
+    console.warn(`[circuit-breaker] failure ${cb.failures}/${CIRCUIT_FAILURE_THRESHOLD} for ${provider}`);
+  }
+  // 异步同步到 DB，不阻塞调用链
+  void writeCircuitState(provider, { ...cb });
 }
 
 function recordSuccess(provider: ProviderName): void {
   circuitBreakers[provider].failures = 0;
+  circuitBreakers[provider].lastFailure = 0;
   circuitBreakers[provider].isOpen = false;
+  // 成功也同步到 DB（清掉其他实例可能残留的 OPEN 状态）
+  void writeCircuitState(provider, { ...circuitBreakers[provider] });
 }
 
-function canTry(provider: ProviderName): boolean {
+/**
+ * 判断是否可以尝试调用该 provider。
+ *
+ * 决策顺序：
+ *   1. 若本地 DB 快照未过期 → 直接用（零 DB 往返）
+ *   2. 否则从 DB 读取共享状态；读到则以 DB 为准
+ *   3. DB 不可用 → 降级为纯内存判断（fail-safe）
+ */
+async function canTry(provider: ProviderName): Promise<boolean> {
+  const local = circuitBreakers[provider];
+  const cached = circuitDbCache[provider];
+  const now = Date.now();
+
+  // 本地内存已经明确是 OPEN 且未到冷却期 → 直接拒绝，不打扰 DB
+  if (local.isOpen && now - local.lastFailure <= CIRCUIT_COOLDOWN_MS) {
+    // 但其他实例可能已经恢复（DB 里有成功记录），所以仍需在冷却期后查 DB
+    if (now - cached.at < CIRCUIT_DB_TTL_MS) return false;
+  }
+
+  if (now - cached.at >= CIRCUIT_DB_TTL_MS) {
+    const shared = await readCircuitState(provider);
+    if (shared) {
+      circuitDbCache[provider] = { state: shared, at: now };
+      // DB 中的状态是权威的 —— 同步到本地
+      circuitBreakers[provider] = { ...shared };
+    }
+    // DB 读取失败 → 保持本地状态不变（fail-safe 降级）
+  }
+
   const cb = circuitBreakers[provider];
   if (!cb.isOpen) return true;
 
-  // Half-open: allow one attempt after cooldown
-  if (Date.now() - cb.lastFailure > CIRCUIT_COOLDOWN_MS) {
+  // Half-open: 冷却期后允许一次尝试
+  if (now - cb.lastFailure > CIRCUIT_COOLDOWN_MS) {
     cb.isOpen = false;
     return true;
   }
@@ -174,6 +279,24 @@ interface BudgetCheckResult {
   reason?: string;
 }
 
+/**
+ * 预算检查失败时的降级策略。
+ *
+ * 2026-12-05 修复：此前为 fail-open —— DB 不可用或 DATABASE_URL 缺失时
+ * 直接放行且 spent=0（等于预算无限）。在 Vercel 多区域部署下，只要某个
+ * 实例拿不到 DB 配置，FREE 用户的 50,000 token/月上限就形同虚设。
+ *
+ * 现在改为 fail-closed：降级到「保守额度」——
+ *   - DATABASE_URL 缺失 → 放行但剩余额度记为 0（阻断）
+ *   - DB 查询失败     → 放行但剩余额度记为 0（阻断）
+ * 只有明确的「DB 正常且未超预算」才放行。
+ *
+ * 这是刻意的取舍：宁可少数请求被误拒（用户看到可重试提示），
+ * 也不能让成本失控（预算守卫失效 = 真金白银损失）。
+ */
+const BUDGET_FAILCLOSED_REASON =
+  'Token budget check unavailable (database unreachable). Request blocked to prevent unbounded cost. Please retry shortly.';
+
 async function checkTokenBudget(
   userId: string,
   plan: string
@@ -183,9 +306,15 @@ async function checkTokenBudget(
   try {
     const connectionString = process.env.DATABASE_URL;
     if (!connectionString) {
-      // Fail-open: if DB is unreachable, allow the request but log
-      console.warn(`[token-budget] DATABASE_URL not set — skipping budget check for ${userId}`);
-      return { allowed: true, budget: monthlyBudget, spent: 0, remaining: monthlyBudget };
+      // Fail-closed: 无 DB 配置时无法核实用量，阻断而非放行
+      console.error(`[token-budget] DATABASE_URL not set — blocking request for ${userId}`);
+      return {
+        allowed: false,
+        budget: monthlyBudget,
+        spent: monthlyBudget,
+        remaining: 0,
+        reason: BUDGET_FAILCLOSED_REASON,
+      };
     }
 
     const sql = neon(connectionString);
@@ -195,14 +324,31 @@ async function checkTokenBudget(
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
     // Sum tokens from conversations this month
+    //
+    // 2026-12-05：同时统计 messages 表的实际用量作为兜底。
+    // conversations.totalTokens 由 sync-engine 等多路径写入，历史数据
+    // 存在为 0 的情况（见 P0-A 修复说明）；messages.tokensInput/tokensOutput
+    // 是更接近真实消耗的数据源。取两者的较大值，宁可高估不可低估。
     const rows = await sql`
-      SELECT COALESCE(SUM("totalTokens"), 0)::int AS spent
-      FROM conversations
-      WHERE "userId" = ${userId}
-        AND "createdAt" >= ${monthStart.toISOString()}
+      SELECT
+        COALESCE(SUM(c."totalTokens"), 0)::bigint AS conv_spent,
+        COALESCE(SUM(agg.tin + agg.tout), 0)::bigint AS msg_spent
+      FROM conversations c
+      LEFT JOIN LATERAL (
+        SELECT
+          COALESCE(SUM(COALESCE(m."tokensInput", 0)), 0)::bigint AS tin,
+          COALESCE(SUM(COALESCE(m."tokensOutput", 0)), 0)::bigint AS tout
+        FROM messages m
+        WHERE m."conversationId" = c.id
+      ) agg ON true
+      WHERE c."userId" = ${userId}
+        AND c."createdAt" >= ${monthStart.toISOString()}
     `;
 
-    const spent = Number(rows[0]?.spent ?? 0);
+    const convSpent = Number(rows[0]?.conv_spent ?? 0);
+    const msgSpent = Number(rows[0]?.msg_spent ?? 0);
+    // 取较大值 —— 两处统计口径不同，取高者避免低估预算消耗
+    const spent = Math.max(convSpent, msgSpent);
     const remaining = Math.max(0, monthlyBudget - spent);
 
     if (remaining <= 0) {
@@ -217,10 +363,16 @@ async function checkTokenBudget(
 
     return { allowed: true, budget: monthlyBudget, spent, remaining };
   } catch (err) {
-    // Fail-open on DB error: allow request, log, and alert
+    // Fail-closed on DB error: 阻断而非放行（见上方说明）
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`[token-budget] Budget check failed for ${userId}: ${msg}`);
-    return { allowed: true, budget: monthlyBudget, spent: 0, remaining: monthlyBudget };
+    console.error(`[token-budget] Budget check failed for ${userId}: ${msg} — blocking request`);
+    return {
+      allowed: false,
+      budget: monthlyBudget,
+      spent: monthlyBudget,
+      remaining: 0,
+      reason: BUDGET_FAILCLOSED_REASON,
+    };
   }
 }
 
@@ -291,7 +443,7 @@ export async function safeLLMCall(opts: SafeLLMCallOptions): Promise<SafeLLMResu
 
   // 3. Try each provider in the fallback chain
   for (const { provider } of FALLBACK_CHAIN) {
-    if (!canTry(provider)) {
+    if (!(await canTry(provider))) {
       console.log(`[safeLLM] Skipping ${provider} (circuit open)`);
       continue;
     }
@@ -428,7 +580,7 @@ export async function* safeLLMStream(
   let lastErrMsg = '';
 
   for (const { provider } of FALLBACK_CHAIN) {
-    if (!canTry(provider)) {
+    if (!(await canTry(provider))) {
       console.log(`[safeLLMStream] Skipping ${provider} (circuit open)`);
       continue;
     }

@@ -1058,8 +1058,21 @@ model ConversationMigration {
   createdAt    DateTime @default(now())
   completedAt  DateTime?
 
-  @@index([userId])
-  @@index([visitorId])
-  @@map("conversation_migrations")
-}
+    @@index([userId])
+    @@index([visitorId])
+    @@map("conversation_migrations")
+  }
+
+  // ─── LLM Circuit Breaker ──────────────────────────────────────────────────────
+  // 跨 serverless 实例共享的熔断器状态。
+  // 此前熔断状态只在内存中，Vercel 多实例下每个实例各自为政，熔断形同虚设。
+  model LlmCircuitBreaker {
+    provider    String   @id
+    failures    Int      @default(0)
+    lastFailure BigInt   @default(0)
+    isOpen      Boolean  @default(false)
+    updatedAt   DateTime @default(now())
+
+    @@map("llm_circuit_breakers")
+  }
 
