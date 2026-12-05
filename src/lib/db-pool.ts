@@ -27,6 +27,7 @@ import {
   neonConfig as NeonConfig,
 } from '@neondatabase/serverless';
 import { Pool as PgPool } from 'pg';
+import { assertSqlSafe } from '@/lib/sql-guard';
 
 function isNeonUrl(url: string | undefined): boolean {
   if (!url) return false;
@@ -119,6 +120,8 @@ async function runSql(
     }
   }
 
+  assertSqlSafe(queryText);
+
   const res = await getHelperPool().query(queryText, params as never[]);
   return res.rows as Record<string, unknown>[];
 }
@@ -137,6 +140,8 @@ async function runRawSql(
   if (!connectionString) {
     throw new Error('DATABASE_URL environment variable is not set');
   }
+
+  assertSqlSafe(queryText);
 
   const res = await getHelperPool().query(queryText, params as never[]);
   return res.rows as Record<string, unknown>[];
