@@ -32,21 +32,20 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  // Cron authorization: verify x-vercel-signature or admin auth
-  const cronSecret = req.headers.get('x-vercel-signature');
-  const validCronSecret = process.env.VERCEL_CRON_SECRET;
+  // 🔒 SECURITY: this triggers a real LLM run and writes rows.
+  //
+  // Previously the guard read `VERCEL_CRON_SECRET` (never configured on Vercel)
+  // as `if (validCronSecret && cronSecret !== validCronSecret)`, so an
+  // `undefined` secret short-circuited the whole check and let any
+  // unauthenticated visitor trigger a guardian discussion.
+  //
+  // `isCronAuthorized` is fail-closed: no configured secret ⇒ nobody authorized.
+  const { authenticateAdminRequest } = await import('@/lib/user-management');
+  const { isCronAuthorized } = await import('@/lib/cron-auth');
 
-  if (validCronSecret && cronSecret !== validCronSecret) {
-    // Fall back to admin check
-    try {
-      const { authenticateAdminRequest } = await import('@/lib/user-management');
-      const adminId = await authenticateAdminRequest(req);
-      if (!adminId) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-      }
-    } catch {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const adminId = await authenticateAdminRequest(req);
+  if (!adminId && !isCronAuthorized(req)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   try {

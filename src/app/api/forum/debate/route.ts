@@ -11,6 +11,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/user-management';
+import { isCronAuthorized } from '@/lib/cron-auth';
 import { getDebateByDate, getRecentDebates, getDebateById, incrementDebateView, castVote, submitTopicSuggestion, runDailyDebate, previewTodaysDebate, startScheduledDebate } from '@/lib/debate-arena-engine';
 
 export const runtime = 'nodejs';
@@ -132,16 +133,20 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true, debateId: result.debateId, topic: result.topic });
     }
 
-    // POST /api/forum/debate (no action) — Run daily debate (admin only in future, cron for now)
+    // POST /api/forum/debate (no action) — Run daily debate (cron only)
+    //
+    // 🔒 SECURITY: this triggers a real LLM run and writes rows.
+    // Previously the guard read `VERCEL_CRON_SECRET` (never configured on Vercel)
+    // as `if (validCronSecret && cronSecret !== validCronSecret)`, so an
+    // `undefined` secret short-circuited the whole check and let any
+    // unauthenticated visitor trigger it.
     if (!action) {
       const adminId = await authenticateAdminRequest(request);
-      if (!adminId) {
-        // Allow without auth for cron-triggered runs (Vercel Cron sets special headers)
-        const cronSecret = request.headers.get('x-vercel-signature');
-        const validCronSecret = process.env.VERCEL_CRON_SECRET;
-        if (validCronSecret && cronSecret !== validCronSecret) {
-          return NextResponse.json({ error: 'Admin or valid cron secret required' }, { status: 403 });
-        }
+      if (!adminId && !isCronAuthorized(request)) {
+        return NextResponse.json(
+          { error: 'Admin or valid cron secret required' },
+          { status: 403 }
+        );
       }
       // Timeout: Vercel Serverless max is ~10s for Hobby / 60s for Pro
       const result = await withTimeout(

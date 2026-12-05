@@ -31,6 +31,37 @@ const nextConfig = {
       { protocol: 'https', hostname: 'avatars.githubusercontent.com' },
     ],
   },
+
+  // ── Security headers ───────────────────────────────────────────────────────
+  // Applied to every response. These are cheap, standard hardening headers that
+  // cost nothing but close several classes of attack:
+  //   - X-Content-Type-Options: stop MIME sniffing (e.g. text/plain → HTML)
+  //   - X-Frame-Options: stop clickjacking (embedding the app in an iframe)
+  //   - Referrer-Policy: don't leak full URLs (may contain tokens) to third parties
+  //   - Permissions-Policy: lock down browser features the app never uses
+  //   - X-DNS-Prefetch-Control: avoid resolving external hosts prematurely
+  //
+  // Note: a strict Content-Security-Policy is deliberately NOT set here — the
+  // app renders remote images (Unsplash, GitHub avatars) and inline styles from
+  // Tailwind, so a naive CSP would break the UI. Add one deliberately, with
+  // per-route nonce support, if/when an audit calls for it.
+  async headers() {
+    return [
+      {
+        source: '/:path*',
+        headers: [
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          {
+            key: 'Permissions-Policy',
+            value: 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
+          },
+          { key: 'X-DNS-Prefetch-Control', value: 'off' },
+        ],
+      },
+    ];
+  },
 };
 
 // Bundle analysis (enable when needed)
