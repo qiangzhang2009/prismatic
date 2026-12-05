@@ -1351,9 +1351,11 @@ export function CommentsSection() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [dateRangeLabel, setDateRangeLabel] = useState<string>('全部时间');
   // Author filter: "all" shows both real visitors and guardian discussions.
-  // "user" shows only real visitor posts — this is the default so the community
-  // feed is not drowned out by auto-generated guardian content.
-  const [authorType, setAuthorType] = useState<'all' | 'user' | 'guardian'>('user');
+  // "user" shows only real visitor posts; "guardian" shows only the
+  // auto-generated persona discussions.
+  // Default is "all" so the feed reflects everything that happened most
+  // recently — visitors see fresh activity either way.
+  const [authorType, setAuthorType] = useState<'all' | 'user' | 'guardian'>('all');
   const [guardians, setGuardians] = useState<Array<{
     personaId: string;
     personaNameZh: string;
@@ -1708,7 +1710,13 @@ export function CommentsSection() {
         >
           <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full border border-white/10 bg-white/5 mb-6">
             <MessageSquare className="w-4 h-4 text-prism-blue" />
-            <span className="text-sm text-text-secondary">用户留言</span>
+            <span className="text-sm text-text-secondary">
+              {authorType === 'all'
+                ? '全部留言'
+                : authorType === 'guardian'
+                  ? '守望者讨论'
+                  : '用户留言'}
+            </span>
             <span className="text-xs text-text-muted/50">·</span>
             <span className="text-xs text-text-muted">{total > 0 ? total : comments.length} 条留言</span>
             {total > 50 && (
@@ -1976,9 +1984,9 @@ export function CommentsSection() {
                   auto-generated guardian discussions */}
               <div className="flex items-center gap-1 ml-2 pl-2 border-l border-white/10">
                 {([
+                  { id: 'all', label: '全部', icon: Layers },
                   { id: 'user', label: '用户留言', icon: MessageSquare },
                   { id: 'guardian', label: '守望者讨论', icon: Sparkles },
-                  { id: 'all', label: '全部', icon: Layers },
                 ] as const).map(({ id, label, icon: Icon }) => {
                   const isActive = authorType === id;
                   return (
