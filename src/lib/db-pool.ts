@@ -59,10 +59,40 @@ function getHelperPool(): NeonPool | PgPool {
 }
 
 /**
+ * A raw SQL fragment that can be embedded inside a tagged template.
+ *
+ * Mirrors `@neondatabase/serverless`'s `UnsafeRawSql`: `sql.unsafe(text)`
+ * returns one of these, and the tagged template splices its `.sql` straight
+ * into the query text instead of binding it as a parameter.
+ *
+ * Without this, `sql\`SELECT 1 FROM ${sql.unsafe(t)}\`` would produce
+ * `SELECT 1 FROM $1` and Postgres would fail with a syntax error.
+ */
+export class UnsafeRawSql {
+  sql: string;
+  constructor(sql: string) {
+    this.sql = sql;
+  }
+}
+
+/** Type guard for an embedded raw SQL fragment. */
+function isUnsafeRawSql(value: unknown): value is UnsafeRawSql {
+  return value instanceof UnsafeRawSql ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as { sql?: unknown }).sql === 'string' &&
+      (value as { sql?: unknown }).sql !== undefined);
+}
+
+/**
  * Build parameterized SQL from a tagged template.
  *
  * Identical API to `@neondatabase/serverless`'s `neon()` tagged template.
  * Supports interpolation `${value}` → $1, $2, ... placeholders.
+ *
+ * Values that are {@link UnsafeRawSql} fragments (produced by `sql.unsafe()`)
+ * are spliced into the query text verbatim — this is how table and column
+ * names are interpolated safely.
  */
 async function runSql(
   strings: TemplateStringsArray,
@@ -78,8 +108,14 @@ async function runSql(
   for (let i = 0; i < strings.length; i++) {
     queryText += strings[i];
     if (i < values.length) {
-      params.push(values[i]);
-      queryText += `$${params.length}`;
+      const value = values[i];
+      if (isUnsafeRawSql(value)) {
+        // Raw fragment — splice verbatim, no placeholder.
+        queryText += value.sql;
+      } else {
+        params.push(value);
+        queryText += `$${params.length}`;
+      }
     }
   }
 
@@ -112,8 +148,13 @@ async function runRawSql(
  *   const sql = neon(DATABASE_URL);
  *   await sql`SELECT * FROM users WHERE id = ${id}`;
  *
- * Also exposes `sql.unsafe(query, params)` for raw SQL with bound parameters,
+ * Also exposes `sql.unsafe(query)` for embedding raw SQL (table/column names),
  * mirroring `@neondatabase/serverless`'s API.
+ *
+ * `sql.unsafe(query, params)` additionally supports the *standalone* form
+ * used elsewhere in this codebase — executing raw SQL with bound parameters
+ * and returning the rows directly. Pass a single argument to get an
+ * embeddable fragment instead.
  */
 export function neon(_connectionString?: string): NeonQueryFunction {
   if (!process.env.DATABASE_URL) {
@@ -121,8 +162,12 @@ export function neon(_connectionString?: string): NeonQueryFunction {
   }
   const tagged = (strings: TemplateStringsArray, ...values: unknown[]) =>
     runSql(strings, values);
-  tagged.unsafe = (query: string, params?: unknown[]) =>
-    runRawSql(query, params ?? []);
+  tagged.unsafe = (query: string, params?: unknown[]) => {
+    // Single-argument call → embeddable fragment (native neon semantics).
+    if (params === undefined) return new UnsafeRawSql(query);
+    // Two-argument call → execute now and return the rows (local extension).
+    return runRawSql(query, params);
+  };
   return tagged as NeonQueryFunction;
 }
 
@@ -232,8 +277,15 @@ export type NeonQueryFunction<
   Row = Record<string, any>,
 > = {
   (strings: TemplateStringsArray, ...values: unknown[]): Promise<Row[]>;
-  /** Run a raw SQL string with bound parameters. */
-  unsafe(query: string, params?: unknown[]): Promise<Row[]>;
+  /**
+   * `unsafe(query)` returns an embeddable raw SQL fragment for use inside a
+   * tagged template — the native `@neondatabase/serverless` behaviour.
+   *
+   * `unsafe(query, params)` executes the raw SQL immediately with bound
+   * parameters and resolves to the rows.
+   */
+  unsafe(query: string): UnsafeRawSql;
+  unsafe(query: string, params: unknown[]): Promise<Row[]>;
 };
 
 export const neonConfig = NeonConfig;
