@@ -1,7 +1,7 @@
 export const runtime = 'nodejs';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import jwt from 'jsonwebtoken';
 
 const AUTH_SECRET = process.env.AUTH_SECRET ?? 'prismatic-dev-secret-2024';

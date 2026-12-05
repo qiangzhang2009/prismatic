@@ -11,7 +11,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { authenticateAdminRequest } from '@/lib/user-management';
 
 export const dynamic = 'force-dynamic';

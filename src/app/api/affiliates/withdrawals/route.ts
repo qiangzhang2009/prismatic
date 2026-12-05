@@ -5,7 +5,7 @@
  * PUT  /api/affiliates/withdrawals — admin processes a withdrawal
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { authenticateAdminRequest } from '@/lib/user-management';
 
 function sql() { return neon(process.env.DATABASE_URL!); }

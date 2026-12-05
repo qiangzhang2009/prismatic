@@ -3,7 +3,7 @@
  * Uses the prismatic_guardian_schedule table (not Prisma)
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { PERSONA_LIST_LIGHT } from '@/lib/persona-list-light';
 
 const DATABASE_URL = process.env.DATABASE_URL;

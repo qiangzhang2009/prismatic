@@ -13,7 +13,7 @@
  * - Trends compare current period vs. previous period of the same length
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 
 export const dynamic = 'force-dynamic';
 

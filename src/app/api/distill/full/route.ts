@@ -25,7 +25,7 @@ async function verifyAdminAuth(req: NextRequest): Promise<{ authorized: boolean;
     const userId = (payload as unknown as { userId?: string }).userId;
     if (!userId) return { authorized: false, error: 'Invalid token' };
 
-    const { neon } = await import('@neondatabase/serverless');
+    const { neon } = await import('@/lib/db-pool');
     const connectionString = process.env.DATABASE_URL;
     if (connectionString) {
       const sql = neon(connectionString);

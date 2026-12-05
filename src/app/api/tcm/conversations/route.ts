@@ -5,7 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateRequest } from '@/lib/user-management';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 
 function getPool() {
   const url = process.env.DATABASE_URL;

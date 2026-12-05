@@ -35,6 +35,7 @@ import {
   useCapacity,
 } from '@/lib/use-admin-data';
 import type { User, UserFilter } from '@/lib/use-admin-data';
+import { useAuthStore } from '@/lib/auth-store';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -70,6 +71,20 @@ const CHART_COLORS = {
 
 function AdminDashboardPage() {
   const [activeTab, setActiveTab] = useState<Tab>('dashboard');
+  const router = useRouter();
+  const user = useAuthStore((s) => s.user);
+  const isInitialized = useAuthStore((s) => s.isInitialized);
+
+  // Client-side guard: middleware only validates the JWT signature + role claim,
+  // but if the userId in the cookie points to a record that's been deleted or
+  // re-migrated (e.g., the DB was switched), `/api/auth/me` returns null and
+  // every admin API call 401s. Detect that state and bounce to sign-in.
+  useEffect(() => {
+    if (!isInitialized) return;
+    if (!user || user.role !== 'ADMIN') {
+      router.replace('/auth/signin?callbackUrl=/admin');
+    }
+  }, [isInitialized, user, router]);
 
   const tabs = [
     { id: 'dashboard' as Tab, label: '数据驾驶舱', icon: LayoutDashboard },
@@ -90,6 +105,7 @@ function AdminDashboardPage() {
               <h1 className="text-2xl font-bold text-white">管理后台</h1>
               <p className="text-gray-400 text-sm mt-1">Prismatic 数据资产管理</p>
             </div>
+            <DistillVersionBadge />
           </div>
 
           <div className="flex gap-1 overflow-x-auto">
@@ -152,6 +168,57 @@ function TabPanel({ children }: { children: React.ReactNode }) {
     >
       {children}
     </motion.div>
+  );
+}
+
+// ─── Distill Version Badge ────────────────────────────────────────────────
+//
+// 实时显示当前 Distillation 版本（v4 legacy / v5 focus+critique），
+// 让 admin 一眼看到当前生产环境跑的是哪个版本。
+
+function DistillVersionBadge() {
+  const { data, isLoading } = useQuery({
+    queryKey: ['distill-version'],
+    queryFn: async () => {
+      const res = await fetch('/api/admin/distill/version');
+      if (!res.ok) return { active: 'v4', default: 'v4' as const, env: 'unknown', source: 'fallback' as const };
+      return res.json();
+    },
+    staleTime: 30_000,
+  });
+
+  const isV5 = data?.active === 'v5';
+
+  return (
+    <div className="flex items-center gap-2">
+      <div
+        className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+          isLoading
+            ? 'bg-gray-800/50 border-gray-700 text-gray-400'
+            : isV5
+              ? 'bg-emerald-900/30 border-emerald-700/50 text-emerald-300'
+              : 'bg-gray-800/50 border-gray-700 text-gray-300'
+        }`}
+        title={
+          isV5
+            ? '当前为 v5 (focus + on-policy critique)'
+            : '当前为 v4 (legacy)'
+        }
+      >
+        <span
+          className={`w-1.5 h-1.5 rounded-full ${
+            isV5 ? 'bg-emerald-400' : 'bg-gray-400'
+          }`}
+        />
+        <span>Distill: {isLoading ? '...' : data?.active ?? 'v4'}</span>
+      </div>
+      <a
+        href="/admin/distill"
+        className="text-xs text-gray-400 hover:text-white transition-colors"
+      >
+        管理 →
+      </a>
+    </div>
   );
 }
 

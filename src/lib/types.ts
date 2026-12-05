@@ -280,6 +280,35 @@ export interface Persona {
     communityRating: number;       // 用户评分均值 1-5
     feedbackCount: number;         // 社区反馈条数
   };
+
+  // ─── v5 Distillation Extension (2026-10-03) ──────────────────────────────
+  // Reverse-KL focus prompt + on-policy critique 的产物
+  // v4 distillation 时不写这些字段（保持向后兼容）
+  distillationV5?: {
+    /** Stress test 题目回答对 */
+    qaPairs: Array<{
+      question: string;
+      topic: string;
+      answer: string;
+      answerZh: string;
+      fidelityScore: number;       // 0-10
+      distortionPoints: string[];
+    }>;
+    /** 综合 stress test 报告 */
+    stressTest: {
+      questionsTotal: number;
+      averageFidelityScore: number;
+      overallGrade: 'A' | 'B' | 'C' | 'D';
+      distortionClusters: Array<{ theme: string; count: number; examples: string[] }>;
+      testedAt: string;
+    } | null;
+    /** Corpus signal 统计（v5 focus prompt 数据来源） */
+    signals: {
+      topTerms: Array<{ term: string; count: number; ratio: number }>;
+      themeKeywords: string[];
+      totalTokens: number;
+    } | null;
+  };
 }
 
 // ─── Conversation ─────────────────────────────────────────────────────────────

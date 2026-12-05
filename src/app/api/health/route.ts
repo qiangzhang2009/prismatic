@@ -13,7 +13,7 @@
  */
 
 import { NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { getRAGStats } from '@/lib/tcm-rag';
 
 interface DependencyStatus {

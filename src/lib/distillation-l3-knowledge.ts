@@ -28,6 +28,7 @@ import type {
   Period,
 } from './distillation-v4-types';
 import { autoGenerateExpressionDNA } from './expression-calibrator';
+import { buildFocusInstruction, type CorpusSignals } from './signal-collector';
 
 // ─── Prompt Templates ─────────────────────────────────────────────────────────────
 
@@ -342,12 +343,19 @@ function buildProperNounNote(personaId: string): string {
   return `\n【Term Translation Reference】 ${entries}\n`;
 }
 
-function buildIdentityPrompt(ctx: ExtractionPromptContext): string {
+function buildIdentityPrompt(
+  ctx: ExtractionPromptContext,
+  signals?: CorpusSignals
+): string {
   const { corpusSample, personaId, primaryLanguage, periodContext } = ctx;
 
   const periodNote = periodContext
     ? `\n【Important】This corpus covers the "${periodContext.label}" period (${periodContext.startYear}-${periodContext.endYear}). ` +
       `Adapt your analysis to this specific phase of the person's thinking.\n`
+    : '';
+
+  const focusHint = signals
+    ? buildFocusInstruction(signals, primaryLanguage === 'zh' ? 'zh' : 'en')
     : '';
 
   return `You are a world-class persona distillation expert. Extract the core identity of this persona from their own writings.
@@ -363,7 +371,7 @@ ${primaryLanguage === 'zh' ? '使用中文输出，同时必须填写中文版�
 2. **Core Tension**: What is their fundamental inner conflict or contradiction that drives their thinking?
 
 3. **Domain Tags**: What are their primary expertise areas? Choose from: philosophy, technology, investment, science, history, spirituality, business, strategy, etc.
-
+${focusHint}
 Return as JSON:
 {
   "identityPrompt": "Source-language identity description (REQUIRED)",
@@ -379,7 +387,10 @@ ${corpusSample.slice(0, 8000)}
 === END CORPUS ===`;
 }
 
-function buildMentalModelPrompt(ctx: ExtractionPromptContext): string {
+function buildMentalModelPrompt(
+  ctx: ExtractionPromptContext,
+  signals?: CorpusSignals
+): string {
   const { corpusSample, personaId, primaryLanguage, periodContext } = ctx;
 
   const periodNote = periodContext
@@ -390,10 +401,15 @@ function buildMentalModelPrompt(ctx: ExtractionPromptContext): string {
     ? '使用中文输出'
     : `使用 ${LANG_NAMES[primaryLanguage] || primaryLanguage} 输出，同时必须填写中文版本字段。`;
 
+  const focusHint = signals
+    ? buildFocusInstruction(signals, primaryLanguage === 'zh' ? 'zh' : 'en')
+    : '';
+
   return `You are extracting the core thinking models from this persona's corpus.
 
 ${periodNote}
-Extract 5-10 core mental models. Return as JSON object with key "mentalModels":
+${focusHint}
+Extract 3-5 core mental models. Return as JSON object with key "mentalModels":
 
 {
   "mentalModels": [
@@ -414,6 +430,13 @@ Extract 5-10 core mental models. Return as JSON object with key "mentalModels":
   ]
 }
 
+Constraints (CRITICAL — keep output under 6000 tokens):
+- 3-5 mental models MAX
+- Each model: 1 evidence item MAX
+- crossDomain: max 2 items
+- keyConcepts: max 2 items per model
+- application / limitation: ONE sentence each, ≤30 words
+
 ${langInstruction}
 ${buildProperNounNote(personaId)}
 === CORPUS SAMPLE ===
@@ -421,15 +444,22 @@ ${corpusSample.slice(0, 12000)}
 === END CORPUS ===`;
 }
 
-function buildValuesPrompt(ctx: ExtractionPromptContext): string {
+function buildValuesPrompt(
+  ctx: ExtractionPromptContext,
+  signals?: CorpusSignals
+): string {
   const { corpusSample, primaryLanguage } = ctx;
 
   const langInstruction = primaryLanguage === 'zh'
     ? '使用中文输出'
     : `使用 ${LANG_NAMES[primaryLanguage] || primaryLanguage} 输出，同时必须填写中文版本字段。`;
 
-  return `${langInstruction}
+  const focusHint = signals
+    ? buildFocusInstruction(signals, primaryLanguage === 'zh' ? 'zh' : 'en')
+    : '';
 
+  return `${langInstruction}
+${focusHint}
 Extract the core VALUES that drive this persona's decisions and worldview.
 
 Return JSON array with:
@@ -460,15 +490,22 @@ ${corpusSample.slice(0, 6000)}
 === END CORPUS ===`;
 }
 
-function buildBoundariesPrompt(ctx: ExtractionPromptContext): string {
+function buildBoundariesPrompt(
+  ctx: ExtractionPromptContext,
+  signals?: CorpusSignals
+): string {
   const { corpusSample, personaId, primaryLanguage } = ctx;
 
   const langInstruction = primaryLanguage === 'zh'
     ? '使用中文输出'
     : `使用 ${LANG_NAMES[primaryLanguage] || primaryLanguage} 输出，同时必须填写中文版本字段。`;
 
-  return `${langInstruction}
+  const focusHint = signals
+    ? buildFocusInstruction(signals, primaryLanguage === 'zh' ? 'zh' : 'en')
+    : '';
 
+  return `${langInstruction}
+${focusHint}
 Extract this persona's intellectual boundaries - what they openly admit to NOT knowing.
 
 Return JSON:
@@ -496,15 +533,22 @@ ${corpusSample.slice(0, 5000)}
 === END CORPUS ===`;
 }
 
-function buildHeuristicsPrompt(ctx: ExtractionPromptContext): string {
+function buildHeuristicsPrompt(
+  ctx: ExtractionPromptContext,
+  signals?: CorpusSignals
+): string {
   const { corpusSample, personaId, primaryLanguage } = ctx;
 
   const langInstruction = primaryLanguage === 'zh'
     ? '使用中文输出'
     : `使用 ${LANG_NAMES[primaryLanguage] || primaryLanguage} 输出，同时必须填写中文版本字段。`;
 
-  return `${langInstruction}
+  const focusHint = signals
+    ? buildFocusInstruction(signals, primaryLanguage === 'zh' ? 'zh' : 'en')
+    : '';
 
+  return `${langInstruction}
+${focusHint}
 Extract 3-6 core decision heuristics - this person's rules for making decisions.
 
 Each heuristic should be a short, actionable rule they live by.
@@ -550,7 +594,7 @@ async function extractWithLLM<T>(
   const cachedSystem = buildCachedSystem(extractionType);
 
   const response = await llm.chat({
-    model: 'deepseek-v4-flash',
+    model: 'deepseek-chat',
     messages: [
       { role: 'system', content: cachedSystem },
       {
@@ -559,7 +603,7 @@ async function extractWithLLM<T>(
       },
     ],
     temperature: 0.3,
-    maxTokens: 4000,
+    maxTokens: 8000,
   });
 
   const rawText = response.content.trim();
@@ -603,9 +647,45 @@ async function extractWithLLM<T>(
     } catch {}
   }
 
+  // Strategy 5: Truncated JSON recovery — try to close open braces/brackets
+  // when response was cut by max_tokens. Identifies the outermost key and
+  // appends closing braces to produce valid partial JSON.
+  if (data === null) {
+    try {
+      const firstBrace = jsonText.indexOf('{');
+      if (firstBrace >= 0) {
+        let candidate = jsonText.slice(firstBrace);
+        // Count open braces vs close braces; if more opens, append closings
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (const ch of candidate) {
+          if (escaped) { escaped = false; continue; }
+          if (ch === '\\') { escaped = true; continue; }
+          if (ch === '"') { inString = !inString; continue; }
+          if (inString) continue;
+          if (ch === '{' || ch === '[') depth++;
+          else if (ch === '}' || ch === ']') depth--;
+        }
+        // If we're inside a string, try to close it
+        if (inString) candidate += '"';
+        // Append close brackets for any remaining open structures
+        while (depth > 0) {
+          candidate += '}';
+          depth--;
+        }
+        data = JSON.parse(candidate);
+        console.warn('[distillation] JSON was truncated by max_tokens; recovered with brace-closing strategy');
+      }
+    } catch (e) {
+      console.warn('[distillation] Strategy 5 failed:', (e as Error).message);
+      console.warn(`[distillation] Last finishReason: ${(response as any).finishReason ?? 'unknown'}`);
+    }
+  }
+
   if (data === null) {
     throw new Error(
-      `Failed to parse JSON from LLM response after 4 fallback strategies. ` +
+      `Failed to parse JSON from LLM response after 5 fallback strategies. ` +
       `First 300 chars: ${rawText.slice(0, 300)}\nLast error: ${parseError?.message}`
     );
   }
@@ -615,7 +695,7 @@ async function extractWithLLM<T>(
     confidence: 0.8,
     autoFixable: true,
     warnings: [],
-    llmModel: response.model ?? 'deepseek-v4-flash',
+    llmModel: response.model ?? 'deepseek-chat',
     tokensUsed: {
       prompt: response.usage?.prompt_tokens ?? 0,
       completion: response.usage?.completion_tokens ?? 0,
@@ -683,6 +763,8 @@ export interface KnowledgeExtractionConfig {
   period?: Period;
   keyConcepts?: TrilingualConcept[];
   llm: any;
+  /** v5: signal collector output for focus prompt injection */
+  signals?: CorpusSignals;
 }
 
 export async function extractKnowledge(
@@ -697,6 +779,7 @@ export async function extractKnowledge(
     period,
     keyConcepts,
     llm,
+    signals,
   } = config;
 
   const ctx: ExtractionPromptContext = {
@@ -719,10 +802,10 @@ export async function extractKnowledge(
         coreTension: string;
         coreTensionZh: string;
         domains: string[];
-      }>(buildIdentityPrompt(ctx), 'identity', llm),
+      }>(buildIdentityPrompt(ctx, signals), 'identity', llm),
 
       extractWithLLM<{ mentalModels: ExtractedMentalModel[] }>(
-        buildMentalModelPrompt(ctx),
+        buildMentalModelPrompt(ctx, signals),
         'mental_models',
         llm
       ),
@@ -732,7 +815,7 @@ export async function extractKnowledge(
         tensions: ExtractedTension[];
         antiPatterns: string[];
         antiPatternsZh: string[];
-      }>(buildValuesPrompt(ctx), 'values', llm),
+      }>(buildValuesPrompt(ctx, signals), 'values', llm),
 
       extractWithLLM<{
         strengths: string[];
@@ -741,10 +824,10 @@ export async function extractKnowledge(
         blindspotsZh: string[];
         honestBoundaries: ExtractedHonestBoundary[];
         sources: { type: string; title: string; description?: string }[];
-      }>(buildBoundariesPrompt(ctx), 'boundaries', llm),
+      }>(buildBoundariesPrompt(ctx, signals), 'boundaries', llm),
 
       extractWithLLM<{ heuristics: ExtractedDecisionHeuristic[] }>(
-        buildHeuristicsPrompt(ctx),
+        buildHeuristicsPrompt(ctx, signals),
         'heuristics',
         llm
       ),

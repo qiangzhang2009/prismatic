@@ -10,7 +10,7 @@
  * - 完全合规：无政治/暴力/色情话题
  */
 
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { getTodayGuardians } from '@/lib/guardian';
 import { getPersonasByIds } from '@/lib/personas';
 import { createLLMProvider } from '@/lib/llm';

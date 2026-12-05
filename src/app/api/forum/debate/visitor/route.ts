@@ -5,26 +5,19 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { cookies } from 'next/headers';
+import { RateLimiter } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
 
 // Rate limiting per IP
-const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 const RATE_LIMIT = 5;
 const RATE_WINDOW = 60 * 1000;
+const visitorRateLimiter = new RateLimiter({ limit: RATE_LIMIT, windowMs: RATE_WINDOW });
 
 function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const record = rateLimitMap.get(ip);
-  if (!record || now > record.resetAt) {
-    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW });
-    return true;
-  }
-  if (record.count >= RATE_LIMIT) return false;
-  record.count++;
-  return true;
+  return visitorRateLimiter.check(ip);
 }
 
 // GET — List visitor contributions for a debate

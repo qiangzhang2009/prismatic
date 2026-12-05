@@ -26,7 +26,7 @@ import type { Source } from './types';
 
 // ─── Language Detection ─────────────────────────────────────────────────────────
 
-const CJK_RANGES = /[\u4e00-\u9fff\u3400-\u4dbf\u{10000}-\u{1ffff}]/u;
+export const CJK_RANGES = /[\u4e00-\u9fff\u3400-\u4dbf\u{10000}-\u{1ffff}]/u;
 const GERMAN_CHARS = /[äöüßÄÖÜ]/;
 const LATIN_CHARS = /[àâçéèêëïîôùûüÿæœÀÂÇÉÈÊËÏÎÔÙÛÜŸÆŒ]/;
 const GREEK_CHARS = /[\u0370-\u03ff\u1f00-\u1fff]/;
@@ -412,26 +412,9 @@ export async function analyzeCorpus(
   personaId: string,
   corpusDir: string
 ): Promise<CorpusHealthReport> {
-  // Read all files
-  const files: CorpusFile[] = [];
-
-  if (fs.existsSync(corpusDir)) {
-    const entries = fs.readdirSync(corpusDir);
-    for (const entry of entries) {
-      const filepath = path.join(corpusDir, entry);
-      const stat = fs.statSync(filepath);
-      if (stat.isFile()) {
-        const content = fs.readFileSync(filepath, 'utf-8');
-        files.push({
-          filename: entry,
-          filepath,
-          content,
-          size: stat.size,
-          lastModified: stat.mtime.toISOString(),
-        });
-      }
-    }
-  }
+  // Recursively read all files (handles texts/2023/, texts/docs/, etc.)
+  const { readCorpusFiles } = await import('./corpus-reader');
+  const files = readCorpusFiles(corpusDir);
 
   if (files.length === 0) {
     return {

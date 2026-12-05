@@ -3,7 +3,7 @@
  * Returns affiliate data for the partner dashboard.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 
 function sql() { return neon(process.env.DATABASE_URL!); }
 

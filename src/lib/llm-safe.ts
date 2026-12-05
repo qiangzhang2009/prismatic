@@ -23,7 +23,7 @@
  */
 
 import { createLLMProviderWithKey, type LLMResponse, type LLMOptions } from './llm';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 
 // ─── Circuit Breaker ───────────────────────────────────────────────────────────
 
@@ -362,5 +362,160 @@ export async function safeLLMCall(opts: SafeLLMCallOptions): Promise<SafeLLMResu
   return {
     success: false,
     error: '所有 AI 提供商暂时不可用，请稍后重试。',
+  };
+}
+
+// ─── Streaming variant ─────────────────────────────────────────────────────
+// Same circuit breaker, prompt-injection filter, and budget guard as safeLLMCall,
+// but yields text chunks as they arrive from the upstream provider.
+
+export interface SafeLLMStreamOptions {
+  userId: string;
+  userPlan: string;
+  messages: LLMOptions['messages'];
+  apiKey?: string;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+}
+
+export interface SafeLLMStreamResult {
+  content: string;       // Full accumulated content
+  provider?: ProviderName;
+  usage?: LLMResponse['usage'];
+  finishReason?: 'stop' | 'length' | 'content_filter';
+  error?: string;
+}
+
+export async function* safeLLMStream(
+  opts: SafeLLMStreamOptions,
+): AsyncGenerator<{ delta: string; done?: boolean; result?: SafeLLMStreamResult }, void, unknown> {
+  const {
+    userId,
+    userPlan,
+    messages,
+    apiKey,
+    temperature = 0.7,
+    maxTokens = 2048,
+    timeoutMs = 55_000,
+  } = opts;
+
+  // 1. Input validation (same as safeLLMCall)
+  for (const msg of messages) {
+    if (msg.role === 'user' || msg.role === 'system') {
+      const lenCheck = validateInputLength(msg.content);
+      if (!lenCheck.valid) {
+        yield { delta: '', done: true, result: { content: '', error: `Input validation failed: ${lenCheck.reason}` } };
+        return;
+      }
+      const injectionCheck = checkPromptInjection(msg.content);
+      if (!injectionCheck.safe) {
+        console.warn(`[safeLLMStream] Prompt injection blocked for user=${userId} score=${injectionCheck.score}: ${injectionCheck.reason}`);
+        yield { delta: '', done: true, result: { content: '', error: 'Invalid input detected. Please rephrase your message.' } };
+        return;
+      }
+    }
+  }
+
+  // 2. Budget check
+  const budget = await checkTokenBudget(userId, userPlan);
+  if (!budget.allowed) {
+    yield { delta: '', done: true, result: { content: '', error: budget.reason } };
+    return;
+  }
+
+  // 3. Try providers in fallback order. On 401/403/quota don't fall through — surface error.
+  let lastErrMsg = '';
+
+  for (const { provider } of FALLBACK_CHAIN) {
+    if (!canTry(provider)) {
+      console.log(`[safeLLMStream] Skipping ${provider} (circuit open)`);
+      continue;
+    }
+
+    const key = apiKey
+      ?? (provider === 'deepseek' ? process.env.DEEPSEEK_API_KEY : undefined)
+      ?? (provider === 'openai' ? process.env.OPENAI_API_KEY : undefined)
+      ?? (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : undefined);
+
+    if (!key) {
+      console.log(`[safeLLMStream] Skipping ${provider} (no API key)`);
+      continue;
+    }
+
+    const llm = createLLMProviderWithKey(provider, key);
+
+    if (!llm.chatStream) {
+      console.warn(`[safeLLMStream] ${provider} has no chatStream; skipping`);
+      continue;
+    }
+
+    const modelName = provider === 'deepseek' ? 'deepseek-chat'
+      : provider === 'anthropic' ? 'claude-sonnet-4-20250514'
+      : 'gpt-4o-mini';
+
+    let accumulated = '';
+    let finalUsage: LLMResponse['usage'] | undefined;
+    let finalFinishReason: SafeLLMStreamResult['finishReason'] | undefined;
+
+    try {
+      const stream = llm.chatStream({
+        model: modelName,
+        messages,
+        temperature,
+        maxTokens,
+      });
+
+      const start = Date.now();
+      for await (const delta of stream) {
+        if (Date.now() - start > timeoutMs) {
+          throw new Error(`stream timeout after ${timeoutMs}ms`);
+        }
+        // Provider-emitted finishReason marker (carried as a hidden token).
+        const finishMatch = typeof delta === 'string' && delta.match(/^\u0000__finishReason__:(stop|length|content_filter|end_turn|tool_use|max_tokens)$/);
+        if (finishMatch) {
+          const r = finishMatch[1];
+          if (r === 'length' || r === 'max_tokens') finalFinishReason = 'length';
+          else if (r === 'content_filter') finalFinishReason = 'content_filter';
+          else finalFinishReason = 'stop';
+          continue;  // Don't yield this marker as content to the caller
+        }
+        accumulated += delta;
+        yield { delta };
+      }
+
+      recordSuccess(provider);
+      // If provider didn't emit a finishReason marker (or we hit maxTokens
+      // without seeing one), default to 'stop' since the stream completed.
+      if (!finalFinishReason) finalFinishReason = 'stop';
+      yield {
+        delta: '',
+        done: true,
+        result: {
+          content: accumulated,
+          provider,
+          usage: finalUsage,
+          finishReason: finalFinishReason,
+        },
+      };
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastErrMsg = msg;
+      tripCircuit(provider);
+      console.error(`[safeLLMStream] ${provider} failed: ${msg}`);
+      // Try next one
+    }
+  }
+
+  yield {
+    delta: '',
+    done: true,
+    result: {
+      content: '',
+      error: lastErrMsg
+        ? `AI 服务暂时不可用，请稍后重试。Error: ${lastErrMsg.slice(0, 100)}`
+        : '所有 AI 提供商暂时不可用，请稍后重试。',
+    },
   };
 }

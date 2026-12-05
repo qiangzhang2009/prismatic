@@ -4,7 +4,7 @@
  * Supports both database users, demo accounts, and auto-restored deleted users
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -42,8 +42,8 @@ const NO_CACHE_HEADERS = {
   'Pragma': 'no-cache',
 };
 
-function createToken(userId: string, email: string): string {
-  return jwt.sign({ userId, email }, AUTH_SECRET, { expiresIn: '30d' });
+function createToken(userId: string, email: string, role: string = 'FREE'): string {
+  return jwt.sign({ userId, email, role }, AUTH_SECRET, { expiresIn: '30d' });
 }
 
 function demoEmailToUUID(email: string): string {
@@ -202,7 +202,7 @@ export async function POST(req: NextRequest) {
         `;
         const dailyCredits = user.dailyCredits || 0;
         const paidCredits = user.credits || 0;
-        const token = createToken(user.id, user.email || email.toLowerCase());
+        const token = createToken(user.id, user.email || email.toLowerCase(), user.role || 'FREE');
         const response = NextResponse.json(
           {
             user: {
@@ -254,7 +254,7 @@ export async function POST(req: NextRequest) {
 
     const dailyCredits = user.dailyCredits || 0;
     const paidCredits = user.credits || 0;
-    const token = createToken(user.id, user.email);
+    const token = createToken(user.id, user.email, user.role || 'FREE');
     console.log(`[login] Success for ${email}: credits=${paidCredits}, dailyCredits=${dailyCredits}, plan=${user.plan}`);
     const response = NextResponse.json(
       {

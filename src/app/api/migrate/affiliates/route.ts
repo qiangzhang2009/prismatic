@@ -3,7 +3,7 @@
  * Admin only: POST /api/migrate/affiliates
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import { authenticateAdminRequest } from '@/lib/user-management';
 
 export async function POST(req: NextRequest) {

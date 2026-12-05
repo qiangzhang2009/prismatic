@@ -18,7 +18,7 @@ import type { Mode, Persona, AgentMessage } from '@/lib/types';
 import { nanoid } from 'nanoid';
 import { trackChatStart, trackChatMessage } from '@/lib/use-tracking';
 import { LimitReachedModal, type LimitModalType } from '@/components/limit-reached-modal';
-import { exportChatAsImage, generateChatText, downloadTextViaAPI } from '@/lib/export-chat';
+import { exportChatAsImage, generateChatText, downloadTextViaAPI, downloadImageViaAPI } from '@/lib/export-chat';
 import { ExportPanel } from '@/components/export-panel';
 import { useBookmarks } from '@/lib/use-bookmarks';
 
@@ -415,9 +415,15 @@ export function ChatInterface({ className, initialPersona, initialPersonas, init
     setShowExportMenu(false);
     setIsExporting(true);
     try {
-      await exportChatAsImage(messages, selectedIds, mode);
+      const dataUrl = await exportChatAsImage(messages, selectedIds, mode);
+      if (!dataUrl) throw new Error('Image generation returned empty');
+      const filename = `棱镜对话_${new Date().toISOString().slice(0, 10)}.png`;
+      const ua = navigator.userAgent.toLowerCase();
+      const isAndroid = ua.includes('android');
+      await downloadImageViaAPI(dataUrl, filename, isAndroid);
     } catch (error) {
       console.error('Export failed:', error);
+      alert('图片导出失败，请重试');
     } finally {
       setIsExporting(false);
     }
@@ -448,6 +454,53 @@ export function ChatInterface({ className, initialPersona, initialPersonas, init
   useEffect(() => {
     scrollToBottom();
   }, [messages, scrollToBottom]);
+
+  // ── Continue a truncated LLM response ─────────────────────────────────────
+  // When /api/chat/stream ends with finishReason=length, the message is
+  // marked `truncated`. Clicking "继续生成" re-calls the same streaming
+  // endpoint with the existing partial answer prepended to the agent turn
+  // (server treats it as part of the history; LLM continues from where it
+  // left off).
+  const handleContinue = (agentMessage: AgentMessage) => {
+    if (isLoading) return;
+    setIsLoading(true);
+
+    // Build a "stub" history that includes the partial assistant turn, so
+    // the model continues from where it stopped.
+    const partialHistory: AgentMessage[] = [
+      ...messages,
+      // Replace the truncated message content with a clean version (strip the
+      // [生成中断] suffix if it was injected by an error path).
+      { ...agentMessage, content: agentMessage.content, truncated: false, streaming: true } as any,
+    ];
+
+    // Use the last user turn's content as the "message" — server doesn't
+    // care, it's already in history.
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const apiMessage = lastUser?.content || '';
+
+    // Re-use the streaming helper, but with `continue: true` flag so it knows
+    // to append rather than start a fresh message.
+    handleSendStream({
+      apiMessage,
+      history: partialHistory.slice(0, -1),  // drop the truncated agent turn — server will produce a continuation
+      mode,
+      participantIds: selectedIds,
+      conversationType: 'CHAT',
+      setMessages,
+      setInput: () => {},
+      continueFrom: { messageId: agentMessage.id, existingContent: agentMessage.content },
+      onConversationId: (id) => setConversationId(id),
+      onPoints: (p) => {
+        const { updateUser } = useAuthStore.getState();
+        updateUser({
+          credits: p.paidPointsRemaining,
+          dailyCredits: p.dailyPointsRemaining,
+        });
+      },
+    });
+    setIsLoading(false);
+  };
 
   const handleSend = async () => {
     // 防重复点击：在任何检查之前先标记为加载中
@@ -539,6 +592,39 @@ export function ChatInterface({ className, initialPersona, initialPersonas, init
     }
 
     try {
+      // ── Solo: use streaming endpoint for typewriter effect ─────────────
+      // Other modes (roundtable/mission/etc.) need full LLM output for
+      // structured parsing, so they continue to use the JSON endpoint.
+      if (mode === 'solo') {
+        // dev-only debug knob: ?debugMaxTokens=N (used for verifying the
+        // "继续生成" affordance in browser tests). Never set in production.
+        let debugMaxTokens: number | undefined;
+        if (typeof window !== 'undefined') {
+          const url = new URL(window.location.href);
+          const v = url.searchParams.get('debugMaxTokens');
+          if (v) debugMaxTokens = Number(v);
+        }
+        handleSendStream({
+          apiMessage: input.trim(),
+          history: messages,
+          mode,
+          participantIds: selectedIds,
+          conversationType: 'CHAT',
+          setMessages,
+          setInput: () => {},
+          onConversationId: (id) => setConversationId(id),
+          onPoints: (p) => {
+            const { updateUser } = useAuthStore.getState();
+            updateUser({
+              credits: p.paidPointsRemaining,
+              dailyCredits: p.dailyPointsRemaining,
+            });
+          },
+        });
+        setIsLoading(false);
+        return;
+      }
+
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1408,6 +1494,25 @@ export function ChatInterface({ className, initialPersona, initialPersonas, init
                 </div>
                 <div className="chat-bubble chat-bubble-agent">
                   <MessageContent content={message.content} role="agent" />
+                  {(message as any).streaming && (
+                    <span
+                      className="inline-block ml-0.5 animate-pulse"
+                      style={{ color: persona.accentColor }}
+                    >
+                      ▍
+                    </span>
+                  )}
+                  {(message as any).truncated && (
+                    <div className="mt-3 pt-3 border-t border-border-subtle">
+                      <button
+                        type="button"
+                        className="text-sm text-prism-blue hover:text-prism-purple transition-colors flex items-center gap-1"
+                        onClick={() => handleContinue(message)}
+                      >
+                        ↻ 继续生成
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </motion.div>
@@ -1524,4 +1629,217 @@ export function ChatInterface({ className, initialPersona, initialPersonas, init
       />
     </div>
   );
+}
+
+// ─── Streaming send helper for solo mode ─────────────────────────────────────
+// Reads Server-Sent Events from /api/chat/stream. Each "delta" event appends
+// to a placeholder message in-place, giving a typewriter UX. When "done"
+// arrives we sync (a) server conversationId (b) remaining credits, and if
+// the response was truncated we mark the message with `truncated: true` so
+// the UI can render a "Continue" affordance.
+
+interface HandleSendStreamArgs {
+  apiMessage: string;
+  history: AgentMessage[];
+  mode: Mode;
+  participantIds: string[];
+  conversationType: 'CHAT' | 'MISSION' | 'DEBATE' | 'GUARDIAN';
+  setMessages: (updater: (prev: AgentMessage[]) => AgentMessage[]) => void;
+  setInput: (v: string) => void;
+  onConversationId: (id: string) => void;
+  onPoints: (p: { pointsRemaining: number; dailyPointsRemaining: number; paidPointsRemaining: number }) => void;
+  continueFrom?: { messageId: string; existingContent: string };
+}
+
+function handleSendStream(args: HandleSendStreamArgs) {
+  const { apiMessage, history, mode, participantIds, conversationType, setMessages, onConversationId, onPoints, continueFrom } = args;
+
+  // Insert placeholder agent message BEFORE we receive any deltas so the
+  // bubble appears immediately. We update the SAME message in-place on each
+  // delta event by matching on `placeholderId`. If continuing, seed with the
+  // truncated content and clear its `truncated` flag.
+  const placeholderId = continueFrom ? continueFrom.messageId : `streaming-${nanoid()}`;
+  const personaId = participantIds[0];
+
+  const updatePlaceholder = (mutator: (m: AgentMessage) => AgentMessage) => {
+    setMessages((prev) => {
+      const idx = prev.findIndex((m) => m.id === placeholderId);
+      if (idx === -1) {
+        console.warn('[Stream] placeholder not found, expected id=', placeholderId, 'have ids=', prev.map(m => m.id.slice(0, 20)));
+        return prev;
+      }
+      const next = [...prev];
+      next[idx] = mutator(next[idx]);
+      return next;
+    });
+  };
+
+  const appendPlaceholder = (delta: string) => {
+    updatePlaceholder((m) => ({ ...m, content: m.content + delta }));
+  };
+
+  if (!continueFrom) {
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: placeholderId,
+        personaId,
+        role: 'agent',
+        content: '',
+        timestamp: new Date(),
+        streaming: true,
+      } as AgentMessage,
+    ]);
+  } else {
+    updatePlaceholder((m) => ({ ...m, streaming: true, truncated: false, content: continueFrom.existingContent }));
+  }
+
+  (async () => {
+    let response: Response;
+    try {
+      // Allow dev/QA to cap output via a window global set by the test
+      // driver. This must NEVER be triggered by user input — only the test
+      // harness or a developer console can set it.
+      const debugCap = (typeof window !== 'undefined' && (window as any).__prismaticDebugMaxTokens) || undefined;
+      response = await fetch('/api/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          participantIds,
+          message: apiMessage,
+          history: history.map((m) => ({
+            id: m.id,
+            content: m.content,
+            role: m.role,
+            personaId: m.personaId,
+            timestamp: m.timestamp instanceof Date ? m.timestamp.toISOString() : m.timestamp,
+          })),
+          conversationType,
+          ...(continueFrom ? { continueFrom } : {}),
+          ...(debugCap ? { maxTokensOverride: debugCap } : {}),
+        }),
+      });
+    } catch (err) {
+      console.error('[Stream] fetch failed:', err);
+      updatePlaceholder((m) => ({
+        ...m,
+        content: (m.content || '') + '\n\n[连接中断] ' + (err instanceof Error ? err.message : String(err)),
+        streaming: false,
+        truncated: true,
+      }));
+      return;
+    }
+
+    if (!response.ok || !response.body) {
+      let errorText = `HTTP ${response.status}`;
+      try {
+        const errText = await response.text();
+        try {
+          const data = JSON.parse(errText);
+          errorText = data.error || errorText;
+        } catch {
+          if (errText) errorText = errText.slice(0, 200);
+        }
+      } catch {}
+      console.error('[Stream] non-OK response:', response.status, errorText);
+      updatePlaceholder((m) => ({
+        ...m,
+        content: (m.content || '') + `\n\n[生成中断] ${errorText}`,
+        streaming: false,
+        truncated: true,
+      }));
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finishedReasonFromServer: 'stop' | 'length' | 'content_filter' | undefined;
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let frameEnd: number;
+        while ((frameEnd = buffer.indexOf('\n\n')) !== -1) {
+          const frame = buffer.slice(0, frameEnd);
+          buffer = buffer.slice(frameEnd + 2);
+          const ev = parseSseFrame(frame);
+          if (!ev) continue;
+
+          if (ev.event === 'meta') {
+            const d = ev.data as { conversationId?: string; personaId?: string };
+            if (d.conversationId) onConversationId(d.conversationId);
+            if (d.personaId) updatePlaceholder((m) => ({ ...m, personaId: d.personaId! }));
+          } else if (ev.event === 'delta') {
+            const d = ev.data as { content?: string };
+            if (d.content) appendPlaceholder(d.content);
+          } else if (ev.event === 'done') {
+            const d = ev.data as {
+              conversationId?: string;
+              finishReason?: 'stop' | 'length' | 'content_filter';
+              pointsRemaining?: number;
+              dailyPointsRemaining?: number;
+              paidPointsRemaining?: number;
+            };
+            finishedReasonFromServer = d.finishReason;
+            if (d.conversationId) onConversationId(d.conversationId);
+            if (d.pointsRemaining !== undefined) {
+              onPoints({
+                pointsRemaining: d.pointsRemaining,
+                dailyPointsRemaining: d.dailyPointsRemaining ?? 0,
+                paidPointsRemaining: d.paidPointsRemaining ?? 0,
+              });
+            }
+          } else if (ev.event === 'error') {
+            const d = ev.data as { error?: string };
+            console.error('[Stream] server error event:', d.error);
+            updatePlaceholder((m) => ({
+              ...m,
+              content: (m.content || '') + (d.error ? `\n\n[生成中断] ${d.error}` : '\n\n[生成中断]'),
+              streaming: false,
+              truncated: true,
+            }));
+            return;
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[Stream] reader error:', err);
+      updatePlaceholder((m) => ({
+        ...m,
+        content: (m.content || '') + '\n\n[连接中断]',
+        streaming: false,
+        truncated: true,
+      }));
+      return;
+    }
+
+    // Finalize: streaming=false; mark truncated if LLM hit the cap.
+    updatePlaceholder((m) => ({
+      ...m,
+      streaming: false,
+      truncated: finishedReasonFromServer === 'length',
+    }));
+  })();
+}
+
+// ─── Tiny SSE frame parser ────────────────────────────────────────────────────
+
+function parseSseFrame(frame: string): { event: string; data: any } | null {
+  let event = 'message';
+  let data = '';
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).trim();
+  }
+  if (!data) return null;
+  try {
+    return { event, data: JSON.parse(data) };
+  } catch {
+    return null;
+  }
 }

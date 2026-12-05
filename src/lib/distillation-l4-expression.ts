@@ -19,6 +19,7 @@ import {
   autoGenerateExpressionDNA,
   assessCorpusQuality,
 } from './expression-calibrator';
+import { buildFocusInstruction, type CorpusSignals } from './signal-collector';
 
 // ─── DeepSeek Prompt Cache System Prompt ──────────────────────────────────────────
 // Extended to 1024+ tokens for cache hit (0.02 CNY/1M vs 0.1 CNY normal).
@@ -353,6 +354,8 @@ export interface ExpressionExtractionConfig {
   sourceLanguage: SupportedLanguage;
   period?: Period;
   llm?: any;  // Optional LLM for advanced extraction
+  /** v5: signal collector output for focus prompt injection */
+  signals?: CorpusSignals;
 }
 
 export async function extractExpression(
@@ -365,6 +368,7 @@ export async function extractExpression(
     sourceLanguage,
     period,
     llm,
+    signals,
   } = config;
 
   // Determine which language the corpus is in
@@ -378,7 +382,8 @@ export async function extractExpression(
         corpusSample,
         corpusLang,
         targetLanguage,
-        llm
+        llm,
+        signals
       );
       // LLM extraction succeeded — use it (it always returns valid structure)
       const toneAnalysis = analyzeTone(corpusSample, corpusLang);
@@ -506,18 +511,23 @@ async function extractExpressionWithLLM(
   corpusSample: string,
   corpusLang: SupportedLanguage,
   targetLang: 'zh-CN' | 'en-US',
-  llm: any
+  llm: any,
+  signals?: CorpusSignals
 ): Promise<LLMExpressionResult> {
   const sample = corpusSample.slice(0, 8000);
+
+  const focusHint = signals
+    ? buildFocusInstruction(signals, corpusLang === 'zh' ? 'zh' : 'en')
+    : '';
 
   const userPrompt = `=== CORPUS SAMPLE ===
 ${sample}
 === END CORPUS ===
-
+${focusHint}
 请严格按上述 JSON Schema 输出，chineseAdaptation 字段请给出具体的3个可操作建议。`;
 
   const response = await llm.chat({
-    model: 'deepseek-v4-flash',
+      model: 'deepseek-v4-pro',
     messages: [
       { role: 'system', content: CACHED_EXPRESSION_SYSTEM },
       { role: 'user', content: userPrompt },

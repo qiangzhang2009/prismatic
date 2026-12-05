@@ -1,11 +1,13 @@
 /**
  * Prismatic — Middleware
- * Protects /app and /admin routes — validates JWT and checks DB role.
+ * Protects /app and /admin routes — validates JWT.
  * Uses jose for Edge runtime compatibility.
  *
  * Security model:
  * - /app routes: require any valid JWT
- * - /admin routes: require JWT + ADMIN role (from DB, or bypassed for demo users)
+ * - /admin routes: require JWT with role === 'ADMIN' (role is embedded in the
+ *   token at login time so we can avoid a DB call from Edge runtime — pg
+ *   cannot run on Edge and the Neon HTTP driver doesn't talk to local PG).
  *
  * Demo user bypass: when ALLOW_ADMIN_BYPASS='true', users with userId starting
  * with 'demo_' or email starting with 'demo' are granted ADMIN access without a
@@ -35,6 +37,7 @@ interface JWTPayload {
   userId: string;
   email?: string;
   name?: string;
+  role?: string;
   iat?: number;
   exp?: number;
 }
@@ -52,30 +55,17 @@ function isDemoUser(userId: string, email?: string): boolean {
   return userId.startsWith('demo_') || (email != null && email.startsWith('demo'));
 }
 
-async function getUserRoleFromDB(userId: string): Promise<string> {
-  try {
-    const { neon } = await import('@neondatabase/serverless');
-    const connectionString = process.env.DATABASE_URL;
-    if (!connectionString) return 'FREE';
-    // eslint-disable-next-line
-    const sql = neon(connectionString);
-    const rows = await sql`
-      SELECT role::text as role
-      FROM users
-      WHERE id = ${userId}
-        AND status::text = 'ACTIVE'
-      LIMIT 1
-    `;
-    if (rows.length === 0) return 'FREE';
-    return String(rows[0].role);
-  } catch (err) {
-    console.error('[middleware] getUserRoleFromDB error:', err);
-    return 'FREE';
-  }
-}
-
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
+
+  // Build the public-facing base URL from Host / x-forwarded-proto headers.
+  // Next.js sets req.url to the LOCAL origin (e.g. http://localhost:3030),
+  // so we MUST derive the public host from request headers to make redirects
+  // work behind Cloudflare Tunnel — otherwise mobile clients get redirected
+  // to https://localhost:3030/... and fail with a mixed-content error.
+  const host = req.headers.get('x-forwarded-host') ?? req.headers.get('host') ?? req.nextUrl.host;
+  const proto = req.headers.get('x-forwarded-proto') ?? (host.startsWith('localhost') ? 'http' : 'https');
+  const publicUrl = `${proto}://${host}`;
 
   // ── Affiliate: parse ?ref=CODE and set httpOnly cookie ─────────────────────
   const ref = req.nextUrl.searchParams.get('ref');
@@ -98,8 +88,8 @@ export async function middleware(req: NextRequest) {
   if (pathname.startsWith('/app')) {
     const token = req.cookies.get('prismatic_token')?.value;
     if (!token || !(await verifyToken(token))) {
-      const signInUrl = new URL('/auth/signin', req.url);
-      signInUrl.searchParams.set('callbackUrl', pathname);
+      const signInUrl = new URL('/auth/signin', publicUrl);
+      signInUrl.searchParams.set('callbackUrl', pathname + req.nextUrl.search);
       return NextResponse.redirect(signInUrl);
     }
     return NextResponse.next();
@@ -109,19 +99,19 @@ export async function middleware(req: NextRequest) {
   if (pathname.startsWith('/admin')) {
     const token = req.cookies.get('prismatic_token')?.value;
     if (!token) {
-      const signInUrl = new URL('/auth/signin', req.url);
+      const signInUrl = new URL('/auth/signin', publicUrl);
       signInUrl.searchParams.set('callbackUrl', pathname);
       return NextResponse.redirect(signInUrl);
     }
 
     const payload = await verifyToken(token);
     if (!payload?.userId) {
-      const signInUrl = new URL('/auth/signin', req.url);
+      const signInUrl = new URL('/auth/signin', publicUrl);
       signInUrl.searchParams.set('callbackUrl', pathname);
       return NextResponse.redirect(signInUrl);
     }
 
-    // DEMO USER BYPASS: inline check, before DB call.
+    // DEMO USER BYPASS: inline check, before role check.
     // CRITICAL: bypass is ONLY allowed when BOTH conditions are met:
     //   1. ALLOW_ADMIN_BYPASS is explicitly set to 'true'
     //   2. NOT in production (or Vercel preview/local dev only)
@@ -131,10 +121,9 @@ export async function middleware(req: NextRequest) {
       return NextResponse.next();
     }
 
-    // DB role check
-    const role = await getUserRoleFromDB(payload.userId);
-    if (role !== 'ADMIN') {
-      return NextResponse.redirect(new URL('/app', req.url));
+    // Role check — read from JWT to stay Edge-runtime compatible.
+    if (payload.role !== 'ADMIN') {
+      return NextResponse.redirect(new URL('/app', publicUrl));
     }
 
     return NextResponse.next();

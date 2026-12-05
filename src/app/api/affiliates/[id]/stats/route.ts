@@ -3,7 +3,7 @@
  * GET /api/affiliates/[id]/stats — affiliate's own dashboard stats
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 
 function sql() { return neon(process.env.DATABASE_URL!); }
 

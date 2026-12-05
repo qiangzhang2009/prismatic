@@ -3,7 +3,7 @@
  * Uses @neondatabase/serverless Pool to bypass Prisma engine incompatibility.
  */
 
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 
 let pool: Pool | null = null;
 

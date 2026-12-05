@@ -96,7 +96,6 @@ export function NavBar() {
             <Brain className="w-3.5 h-3.5" />
             中医助手
           </Link>
-          <AdminQuickLink />
           <Link
             href="/app"
             className="text-sm bg-prism-gradient text-white px-4 py-1.5 rounded-lg hover:opacity-90 transition-opacity"
@@ -218,9 +217,7 @@ function MobileUserSection({ onClose }: { onClose: () => void }) {
           <MobileLink href="/app" icon={History} label="历史对话" onClose={onClose} />
           <MobileLink href="/bookmarks" icon={Bookmark} label="我的收藏" onClose={onClose} />
           <MobileLink href="/settings" icon={Settings} label="账号设置" onClose={onClose} />
-          {user.role === 'ADMIN' && (
-            <MobileLink href="/admin" icon={ShieldCheck} label="管理后台" onClose={onClose} />
-          )}
+          {/* 管理后台入口已统一移至 UserMenu 下拉菜单 (避免 nav 条冗余) */}
           {user.plan === 'FREE' && (
             <div className="px-3 py-2.5 rounded-lg bg-gradient-to-r from-amber-500/10 to-prism-purple/10 border border-amber-500/20 mt-2">
               <p className="text-xs text-text-secondary mb-1">
@@ -288,21 +285,5 @@ function MobileLink({
   );
 }
 
-/**
- * Admin 快捷入口 — 桌面端 nav-bar 顶部固定显示，避免藏在 dropdown 里
- * admin user 登录后立刻可见，点击直达 /admin
- */
-function AdminQuickLink() {
-  const { user } = useAuthStore();
-  if (!user || user.role !== 'ADMIN') return null;
-  return (
-    <Link
-      href="/admin"
-      className="text-sm text-prism-purple hover:text-prism-blue flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-prism-purple/10 hover:bg-prism-purple/20 transition-all border border-prism-purple/20 hover:border-prism-purple/40"
-      title="管理后台"
-    >
-      <ShieldCheck className="w-3.5 h-3.5" />
-      管理后台
-    </Link>
-  );
-}
+// 已于 2026-10-03 彻底删除 AdminQuickLink (桌面顶栏的 "管理后台" 入口)
+// 用户下拉菜单中保留唯一入口

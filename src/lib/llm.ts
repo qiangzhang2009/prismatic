@@ -204,6 +204,78 @@ export class AnthropicProvider implements LLMProvider {
       throw err;
     }
   }
+
+  async *chatStream(options: LLMOptions): AsyncGenerator<string, void, unknown> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60000);
+
+    const systemMessage = options.messages.find(m => m.role === 'system')?.content ?? '';
+    const userMessages = options.messages.filter(m => m.role !== 'system');
+
+    let response: Response;
+    try {
+      response = await fetch(`${this.baseURL}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': this.apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        body: JSON.stringify({
+          model: options.model ?? 'claude-sonnet-4-20250514',
+          system: systemMessage,
+          messages: userMessages.map(m => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content,
+          })),
+          temperature: options.temperature ?? 0.7,
+          max_tokens: options.maxTokens ?? 2048,
+          stream: true,
+        }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timeout);
+      if ((err as Error).name === 'AbortError') {
+        throw new Error('Anthropic API stream timed out after 60 seconds');
+      }
+      throw err;
+    }
+
+    if (!response.ok || !response.body) {
+      clearTimeout(timeout);
+      throw new Error(`Anthropic API error: ${response.status}`);
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const textEncoder = new TextEncoder();
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        for (const line of chunk.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(data);
+            if (parsed.type === 'content_block_delta' && parsed.delta?.type === 'text_delta') {
+              yield parsed.delta.text ?? '';
+            } else if (parsed.type === 'message_delta' && parsed.delta?.stop_reason) {
+              // Anthropic's "stop_reason" arrives in message_delta at the end.
+              yield `\u0000__finishReason__:${parsed.delta.stop_reason}`;
+            }
+          } catch {}
+        }
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 // ─── DeepSeek Provider ────────────────────────────────────────────────────
@@ -319,8 +391,17 @@ export class DeepSeekProvider implements LLMProvider {
 
             try {
               const parsed = JSON.parse(data);
-              const content = parsed.choices?.[0]?.delta?.content;
+              const choice = parsed.choices?.[0];
+              const content = choice?.delta?.content;
+              const finishReason = choice?.finish_reason;
               if (content) yield content;
+              // Emit finishReason on the LAST chunk so the consumer can
+              // detect "length" (truncated) vs "stop" (natural end). The
+              // consumer is responsible for not appending this to the user-
+              // visible text.
+              if (finishReason) {
+                yield `\u0000__finishReason__:${finishReason}`;
+              }
             } catch {}
           }
         }

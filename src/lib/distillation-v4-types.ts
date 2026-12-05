@@ -324,6 +324,42 @@ export interface IterationRecord {
   tokensUsed: number;
 }
 
+// ─── v5 Distillation Extension Types (2026-10-03) ────────────────────────
+// These types are used by the v5 distillation pipeline:
+// - PersonaQAPair: stress test Q&A with fidelity scoring
+// - PersonaStressTest: aggregated critique report
+// - Knowledge distillation integration: write these to the persona's
+//   `distillationV5` field, not the DB (Phase A: no schema migration).
+
+export interface PersonaQAPair {
+  question: string;
+  topic: 'mentalModel' | 'value' | 'tension' | 'core_concept' | 'value_tradeoff' | 'boundary' | 'application' | 'criticism' | string;
+  answer: string;
+  answerZh: string;
+  fidelityScore: number;       // 0-10 (judge LLM score)
+  distortionPoints: string[];  // identified weaknesses
+}
+
+export interface PersonaStressTest {
+  questionsTotal: number;
+  averageFidelityScore: number;
+  overallGrade: 'A' | 'B' | 'C' | 'D';
+  distortionClusters: Array<{
+    theme: string;
+    count: number;
+    examples: string[];
+  }>;
+  critiqueItems: Array<{
+    question: string;
+    topic: string;
+    response: string;
+    fidelityScore: number;
+    distortionPoints: string[];
+    rationale: string;
+  }>;
+  testedAt: string;
+}
+
 // ─── Complete v4 Distilled Persona ──────────────────────────────────────────────
 
 export interface DistilledPersonaMeta {

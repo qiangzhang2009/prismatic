@@ -9,7 +9,7 @@
 export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 

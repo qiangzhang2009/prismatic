@@ -3,7 +3,7 @@
  * POST /api/affiliates/attribution — record first-touch referral for logged-in user
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 
 function sql() { return neon(process.env.DATABASE_URL!); }
 

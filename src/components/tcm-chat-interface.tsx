@@ -11,7 +11,7 @@ import { useDailyLimit, saveDailyCount } from '@/lib/use-daily-limit';
 import { useAuthStore } from '@/lib/auth-store';
 import { LimitReachedModal, type LimitModalType } from '@/components/limit-reached-modal';
 import { ExportPanel } from '@/components/export-panel';
-import { exportChatAsImage, generateChatText, downloadTextViaAPI } from '@/lib/export-chat';
+import { exportChatAsImage, generateChatText, downloadTextViaAPI, downloadImageViaAPI } from '@/lib/export-chat';
 import type { AgentMessage, Mode } from '@/lib/types';
 import type { PersonaMeta } from '@/lib/export-chat';
 
@@ -587,13 +587,18 @@ export function TCMChatInterface() {
     if (messages.length === 0) return;
     setIsExporting(true);
     try {
-      await exportChatAsImage(
+      const dataUrl = await exportChatAsImage(
         messagesAsAgentMessages,
         [selectedPersona.id],
         'solo',
         `向${selectedPersona.nameZh}提问`,
         [selectedPersona as PersonaMeta]
       );
+      if (!dataUrl) throw new Error('Image generation returned empty');
+      const filename = `棱镜对话_${new Date().toISOString().slice(0, 10)}.png`;
+      const ua = navigator.userAgent.toLowerCase();
+      const isAndroid = ua.includes('android');
+      await downloadImageViaAPI(dataUrl, filename, isAndroid);
     } catch (error) {
       console.error('[TCM Export] Image export failed:', error);
       alert('图片导出失败，请重试');

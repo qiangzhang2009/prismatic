@@ -2,7 +2,7 @@
  * Shared admin database pool — bypasses broken Prisma engine binary.
  * All admin API routes use this instead of Prisma Client.
  */
-import { Pool, neon } from '@neondatabase/serverless';
+import { Pool, neon } from '@/lib/db-pool';
 
 let _pool: Pool | null = null;
 

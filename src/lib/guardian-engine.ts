@@ -11,7 +11,7 @@
  * and without mentions, guardians organically engage with interesting conversations.
  */
 
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { prisma } from '@/lib/prisma';
 import { recordPersonaInteraction, buildPersonaInteractionPrompt } from '@/lib/guardian';
 import { PERSONAS } from '@/lib/personas';

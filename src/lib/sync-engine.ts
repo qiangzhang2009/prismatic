@@ -180,28 +180,104 @@ export async function runSync(
   const existingDevice = await prisma.device.findUnique({ where: { id: deviceId } });
   const isVisitorDevice = existingDevice && existingDevice.userId === deviceId;
 
-  const device = await prisma.device.upsert({
-    where: { id: deviceId },
-    create: {
-      id: deviceId,
-      userId,
-      deviceName: deviceInfo?.deviceName || null,
-      deviceType: (deviceInfo?.deviceType as any) || 'UNKNOWN',
-      platform: deviceInfo?.platform || null,
-      browser: deviceInfo?.browser || null,
-      osVersion: deviceInfo?.osVersion || null,
-      lastActiveAt: new Date(),
-    },
-    update: {
-      lastActiveAt: new Date(),
-      // Claim this device for the logged-in user (fixes visitor-device ownership issue)
-      ...(isVisitorDevice ? { userId } : {}),
-      ...(deviceInfo?.deviceName && { deviceName: deviceInfo.deviceName }),
-      ...(deviceInfo?.deviceType && { deviceType: deviceInfo.deviceType as any }),
-      ...(deviceInfo?.platform && { platform: deviceInfo.platform }),
-      ...(deviceInfo?.browser && { browser: deviceInfo.browser }),
-    },
-  });
+  // ── Step 1a: Sanity check — does the userId actually exist? ────────────
+  // Defense in depth: JWT may have been issued for a user that was later deleted,
+  // or for a demo/visitor ID that never made it into the users table.
+  // If userId is unknown, provision a visitor User so the device FK constraint is satisfied.
+  let validUserId: string | null = null;
+  try {
+    const userExists = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
+    if (userExists) {
+      validUserId = userId;
+    } else {
+      // Provision a visitor user with a deterministic ID derived from the deviceId.
+      // This lets the device's FK reference a real user record.
+      const visitorId = `visitor:${deviceId}`;
+      const existingVisitor = await prisma.user.findUnique({
+        where: { id: visitorId },
+        select: { id: true },
+      });
+      if (existingVisitor) {
+        validUserId = visitorId;
+      } else {
+        // Try to create; ignore unique-constraint races (another concurrent request won).
+        try {
+          await prisma.user.create({
+            data: {
+              id: visitorId,
+              role: 'FREE',
+              plan: 'FREE',
+              status: 'ACTIVE',
+              preferences: {},
+            },
+          });
+          validUserId = visitorId;
+          console.log('[Sync] Created visitor user', visitorId, 'for device', deviceId);
+        } catch (createErr: any) {
+          if (createErr?.code === 'P2002') {
+            validUserId = visitorId;
+          } else {
+            console.warn('[Sync] visitor user create failed:', createErr?.message ?? createErr);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Sync] user existence check failed:', err instanceof Error ? err.message : err);
+  }
+
+  const device = await (async () => {
+    try {
+      return await prisma.device.upsert({
+        where: { id: deviceId },
+        create: {
+          id: deviceId,
+          // If userId is not a real user, link device to itself (visitor mode)
+          // so the FK constraint is satisfied and the sync can proceed.
+          userId: validUserId ?? deviceId,
+          deviceName: deviceInfo?.deviceName || null,
+          deviceType: (deviceInfo?.deviceType as any) || 'UNKNOWN',
+          platform: deviceInfo?.platform || null,
+          browser: deviceInfo?.browser || null,
+          osVersion: deviceInfo?.osVersion || null,
+          lastActiveAt: new Date(),
+        },
+        update: {
+          lastActiveAt: new Date(),
+          // Claim this device for the logged-in user (fixes visitor-device ownership issue).
+          // Only attempt ownership transfer if userId is known to exist in users table.
+          ...(isVisitorDevice && validUserId ? { userId: validUserId } : {}),
+          ...(deviceInfo?.deviceName && { deviceName: deviceInfo.deviceName }),
+          ...(deviceInfo?.deviceType && { deviceType: deviceInfo.deviceType as any }),
+          ...(deviceInfo?.platform && { platform: deviceInfo.platform }),
+          ...(deviceInfo?.browser && { browser: deviceInfo.browser }),
+        },
+      });
+    } catch (err: any) {
+      // Last-resort fallback: FK violation or other constraint failure.
+      // Log and re-link device to itself (visitor mode) so sync can still proceed.
+      console.warn('[Sync] device upsert failed, falling back to visitor mode:', err?.message ?? err);
+      try {
+        return await prisma.device.upsert({
+          where: { id: deviceId },
+          create: {
+            id: deviceId,
+            userId: deviceId, // self-link = visitor
+            lastActiveAt: new Date(),
+          },
+          update: { lastActiveAt: new Date() },
+        });
+      } catch (err2: any) {
+        // If even visitor fallback fails (e.g. table missing), return a virtual device object
+        // so callers that just need `device.id` still work.
+        console.error('[Sync] device upsert critical failure, returning virtual device:', err2?.message ?? err2);
+        return { id: deviceId, userId: deviceId } as any;
+      }
+    }
+  })();
   console.log('[runSync] Device upserted. id=' + device.id + ' userId=' + device.userId + ' platform=' + device.platform + ' localSnapshots=' + (localSnapshots?.length || 0) + ' claimedFromVisitor=' + (!!isVisitorDevice));
 
   // ── Step 2: Get all server-side local_conversations for this device ──
@@ -325,35 +401,71 @@ export async function runSync(
 
   // ── Step 6: Generate sync token ──────────────────────────────────────
   const newSyncToken = nanoid(16);
-  await prisma.device.update({
-    where: { id: device.id },
-    data: {
-      syncToken: newSyncToken,
-      lastSyncedAt: new Date(),
-    },
-  });
+  try {
+    await prisma.device.update({
+      where: { id: device.id },
+      data: {
+        syncToken: newSyncToken,
+        lastSyncedAt: new Date(),
+      },
+    });
+  } catch (err: any) {
+    // If the device somehow doesn't exist (shouldn't happen — upserted above),
+    // log and continue. The sync itself is still valid; the token will be regenerated next time.
+    console.warn('[Sync] device.update failed, continuing without syncToken:', err?.message ?? err);
+  }
 
   // ── Step 7: Log the sync operation ───────────────────────────────────
-  const syncLog = await prisma.syncLog.create({
-    data: {
-      userId,
-      deviceId: device.id,
-      direction: 'MERGE',
-      pushedCount: toPush.length,
-      pulledCount: pullConversations.length,
-      mergedCount: toUpdateLocal.length,
-      conflictCount: conflicts.length,
-      status: conflicts.length === 0 ? 'SUCCESS' : conflicts.length > 3 ? 'FAILED' : 'PARTIAL',
-      details: JSON.stringify({
-        acknowledgedCount: acknowledged.length,
-        conflicts: conflicts.map(c => ({
-          key: c.conversationKey,
-          type: c.conflictType,
-        })),
-      }),
-      durationMs: Date.now() - startMs,
-    },
-  });
+  // Use validUserId (which is either the real user or a provisioned visitor) so the FK
+  // constraint on sync_logs.userId is always satisfied.
+  const syncLog = await (async () => {
+    try {
+      return await prisma.syncLog.create({
+        data: {
+          userId: validUserId ?? userId,
+          deviceId: device.id,
+          direction: 'MERGE',
+          pushedCount: toPush.length,
+          pulledCount: pullConversations.length,
+          mergedCount: toUpdateLocal.length,
+          conflictCount: conflicts.length,
+          status: conflicts.length === 0 ? 'SUCCESS' : conflicts.length > 3 ? 'FAILED' : 'PARTIAL',
+          details: JSON.stringify({
+            acknowledgedCount: acknowledged.length,
+            conflicts: conflicts.map(c => ({
+              key: c.conversationKey,
+              type: c.conflictType,
+            })),
+          }),
+          durationMs: Date.now() - startMs,
+        },
+      });
+    } catch (err: any) {
+      // If even the valid user fails, log the operation under a synthetic system user.
+      // Never let a logging failure abort the sync.
+      console.warn('[Sync] syncLog create failed, using synthetic logger:', err?.message ?? err);
+      try {
+        return await prisma.syncLog.create({
+          data: {
+            userId: 'system:sync-engine',
+            deviceId: device.id,
+            direction: 'MERGE',
+            pushedCount: toPush.length,
+            pulledCount: pullConversations.length,
+            mergedCount: toUpdateLocal.length,
+            conflictCount: conflicts.length,
+            status: 'PARTIAL',
+            details: JSON.stringify({ warning: 'logged under synthetic system user', originalUserId: userId }),
+            durationMs: Date.now() - startMs,
+          },
+        });
+      } catch (err2: any) {
+        // If logging completely fails, return a virtual log so callers don't crash.
+        console.error('[Sync] syncLog critical failure:', err2?.message ?? err2);
+        return { id: 'synthetic-log' } as any;
+      }
+    }
+  })();
 
   console.log('[runSync] Done. result: acknowledged=' + acknowledged.length + ' toPull=' + pullConversations.length + ' conflicts=' + conflicts.length + ' pushed=' + toPush.length + ' duration=' + (Date.now() - startMs) + 'ms');
 

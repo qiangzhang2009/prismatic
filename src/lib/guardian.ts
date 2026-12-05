@@ -9,7 +9,7 @@
  * - The system uses LLM to generate authentic guardian responses
  */
 
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 import { getPersonasByIds, PERSONAS } from '@/lib/personas';
 import { BANNED_PERSONAS } from '@/lib/banned-personas';
 

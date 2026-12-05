@@ -4,7 +4,7 @@
  * Used by the Prismatic analytics dashboard.
  */
 
-import { neon, NeonQueryFunction } from '@neondatabase/serverless';
+import { neon, NeonQueryFunction } from '@/lib/db-pool';
 
 function requireDatabase(): NeonQueryFunction<false, false> {
   const connectionString = process.env.DATABASE_URL;

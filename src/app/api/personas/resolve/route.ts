@@ -9,7 +9,7 @@
 export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from 'next/server';
-import { Pool } from '@neondatabase/serverless';
+import { Pool } from '@/lib/db-pool';
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);

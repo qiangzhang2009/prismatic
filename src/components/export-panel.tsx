@@ -9,7 +9,7 @@ import {
   Hash, SlidersHorizontal, Camera
 } from 'lucide-react';
 import type { AgentMessage, Mode } from '@/lib/types';
-import { exportChatAsImage, generateChatText, downloadTextViaAPI, type PersonaMeta } from '@/lib/export-chat';
+import { exportChatAsImage, generateChatText, downloadTextViaAPI, downloadImageViaAPI, type PersonaMeta } from '@/lib/export-chat';
 
 type DateFilter = 'all' | 'today' | 'week';
 type ExportFormat = 'image' | 'text';
@@ -267,24 +267,8 @@ export function ExportPanel({
           ),
         ]);
         if (!dataUrl) throw new Error('Image generation returned empty');
-        const filename = `棱镜对话_${new Date().toISOString().slice(0, 10)}.jpg`;
-        const res = await fetch('/api/export/image', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dataUrl, filename }),
-        });
-        if (!res.ok) throw new Error(`Server error: ${res.status}`);
-        const { id, filename: safeFilename } = await res.json() as { id: string; filename: string };
-        const imageUrl = `/api/export/image?id=${encodeURIComponent(id)}&filename=${encodeURIComponent(safeFilename)}`;
-
-        const previewUrl = imageUrl + (imageUrl.includes('?') ? '&preview=1' : '?preview=1');
-        if (isAndroid) {
-          window.open(previewUrl, '_blank');
-        } else if (isIOS) {
-          location.href = previewUrl;
-        } else {
-          location.href = imageUrl;
-        }
+        const filename = `棱镜对话_${new Date().toISOString().slice(0, 10)}.png`;
+        await downloadImageViaAPI(dataUrl, filename, isAndroid);
         setTimeout(onClose, 800);
       } else {
         const content = await generateChatText(msgsToExport, selectedPersonaIds, mode, personas);

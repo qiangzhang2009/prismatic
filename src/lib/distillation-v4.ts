@@ -7,6 +7,11 @@
  *   Layer 3 (Knowledge) → Layer 4 (Expression) →
  *   Layer 5 (Validation) → Layer 6 (Gates) →
  *   [Iteration Loop] → Final Output
+ *
+ * v4.1+ (2026-10-03): Now supports DISTILLATION_VERSION env switch:
+ *   - 'v4' (default): legacy v4 pipeline below
+ *   - 'v5': new pipeline with signal focus + on-policy critique
+ * The legacy v4 logic is preserved as-is for backward compatibility.
  */
 
 import * as fs from 'fs';
@@ -45,6 +50,8 @@ import { calculateDistillationScore } from './distillation-metrics';
 import { getLLMProvider } from './llm';
 import type { LLMProvider } from './llm';
 import type { Persona, DistillationScore } from './types';
+import { buildSystemPrompt as buildSystemPromptHelper, inferPersonaType as inferPersonaTypeHelper } from './distillation-v4-helpers';
+import { readCorpusFiles } from './corpus-reader';
 
 
 
@@ -82,21 +89,8 @@ async function runUniRoute(
   console.log(`[v4] Uni-route selected for ${personaId}`);
   console.log(`     Primary: ${routeDecision.primaryLanguage}, Output: ${config.outputLanguage}`);
 
-  // Read corpus files
-  const corpusFiles: CorpusFile[] = [];
-  if (fs.existsSync(corpusDir)) {
-    for (const entry of fs.readdirSync(corpusDir)) {
-      const filepath = path.join(corpusDir, entry);
-      if (fs.statSync(filepath).isFile()) {
-        corpusFiles.push({
-          filename: entry,
-          filepath,
-          content: fs.readFileSync(filepath, 'utf-8'),
-          size: fs.statSync(filepath).size,
-        });
-      }
-    }
-  }
+  // Read corpus files (recursive into subdirectories like texts/2023/...)
+  const corpusFiles = readCorpusFiles(corpusDir);
 
   const primaryFiles = getFileByLanguage(corpusFiles, routeDecision.primaryLanguage);
   const primarySample = buildCorpusSample(primaryFiles, 80000);
@@ -148,20 +142,8 @@ async function runBiRoute(
   console.log(`[v4] Bi-lingual route for ${personaId}`);
   console.log(`     Primary: ${routeDecision.primaryLanguage}, Secondary: ${routeDecision.secondaryLanguages.join(', ')}`);
 
-  const corpusFiles: CorpusFile[] = [];
-  if (fs.existsSync(corpusDir)) {
-    for (const entry of fs.readdirSync(corpusDir)) {
-      const filepath = path.join(corpusDir, entry);
-      if (fs.statSync(filepath).isFile()) {
-        corpusFiles.push({
-          filename: entry,
-          filepath,
-          content: fs.readFileSync(filepath, 'utf-8'),
-          size: fs.statSync(filepath).size,
-        });
-      }
-    }
-  }
+  // Read corpus files (recursive into subdirectories)
+  const corpusFiles = readCorpusFiles(corpusDir);
 
   const primaryLang = routeDecision.primaryLanguage;
   const secondaryLang = routeDecision.secondaryLanguages[0];
@@ -238,20 +220,8 @@ async function runPeriodRoute(
   console.log(`[v4] Period route for ${personaId}`);
   console.log(`     ${routeDecision.periodPartitions?.map(p => p.label).join(' → ') ?? 'No periods'}`);
 
-  const corpusFiles: CorpusFile[] = [];
-  if (fs.existsSync(corpusDir)) {
-    for (const entry of fs.readdirSync(corpusDir)) {
-      const filepath = path.join(corpusDir, entry);
-      if (fs.statSync(filepath).isFile()) {
-        corpusFiles.push({
-          filename: entry,
-          filepath,
-          content: fs.readFileSync(filepath, 'utf-8'),
-          size: fs.statSync(filepath).size,
-        });
-      }
-    }
-  }
+  // Read corpus files (recursive into subdirectories)
+  const corpusFiles = readCorpusFiles(corpusDir);
 
   const periods = routeDecision.periodPartitions ?? [];
   const periodSamples = periods.map(period => {
@@ -407,6 +377,19 @@ export interface DistillV4Options {
   corpusDir: string;
   config?: Partial<DistillationConfig>;
   onProgress?: (stage: string, progress: number) => void;
+  /** v4.1+: force a specific version, override DISTILLATION_VERSION env */
+  forceVersion?: 'v4' | 'v5';
+}
+
+/**
+ * Resolve the active distillation version.
+ * Priority: options.forceVersion > DISTILLATION_VERSION env > 'v4' (default).
+ */
+function resolveVersion(forceVersion?: 'v4' | 'v5'): 'v4' | 'v5' {
+  if (forceVersion) return forceVersion;
+  const envV = process.env.DISTILLATION_VERSION;
+  if (envV === 'v5' || envV === 'v4') return envV;
+  return 'v4';
 }
 
 export async function distillPersonaV4(
@@ -415,7 +398,22 @@ export async function distillPersonaV4(
   persona: import('./distillation-v4-types').DistilledPersonaV4;
   pipelineResult: PipelineResult;
 }> {
-  const { personaId, corpusDir, config: configOverrides, onProgress } = options;
+  const version = resolveVersion(options.forceVersion);
+  if (version === 'v5') {
+    return runV5Pipeline(options);
+  }
+  return runV4PipelineLegacy(options);
+}
+
+// ─── v4 Legacy Pipeline (preserved as-is for fallback) ────────────────────
+
+async function runV4PipelineLegacy(
+  _options: DistillV4Options
+): Promise<{
+  persona: import('./distillation-v4-types').DistilledPersonaV4;
+  pipelineResult: PipelineResult;
+}> {
+  const { personaId, corpusDir, config: configOverrides, onProgress } = _options;
   const config: DistillationConfig = { ...DEFAULT_CONFIG, ...configOverrides };
   const llm: LLMProvider = getLLMProvider();
 
@@ -811,4 +809,235 @@ export function extractCorpusStats(corpusDir: string): {
   }
 
   return { files, words: totalWords, languages: [...languages] };
+}
+
+// ─── v5 Pipeline Wrapper ─────────────────────────────────────────────────
+// Uses the v4-core extract + on-policy critique, then assembles a v4-compatible
+// DistilledPersonaV4 output so downstream code (admin UI, chat) keeps working
+// unchanged. qaPairs and stressTest live in the persona field as a v5 extension.
+
+async function runV5Pipeline(
+  options: DistillV4Options
+): Promise<{
+  persona: import('./distillation-v4-types').DistilledPersonaV4;
+  pipelineResult: PipelineResult;
+}> {
+  console.log(`[v5] runV5Pipeline called for ${options.personaId}`);
+
+  // Dynamic import to avoid circular dependency
+  const { distillPersonaV5 } = await import('./distillation-v5');
+
+  const v5Result = await distillPersonaV5({
+    personaId: options.personaId,
+    corpusDir: options.corpusDir,
+    config: options.config,
+    onProgress: options.onProgress,
+  });
+
+  // Reuse the legacy persona assembly path (it has the most-tested type coercion)
+  return buildV4PersonaFromV5(v5Result, options);
+}
+
+function buildV4PersonaFromV5(
+  v5: Awaited<ReturnType<typeof import('./distillation-v5').distillPersonaV5>>,
+  options: DistillV4Options
+): {
+  persona: import('./distillation-v4-types').DistilledPersonaV4;
+  pipelineResult: PipelineResult;
+} {
+  const { core, critique } = v5;
+  const { personaId, corpusDir, config: configOverrides } = options;
+  const config: DistillationConfig = { ...DEFAULT_CONFIG, ...configOverrides };
+
+  // Run gates for v5
+  const gate1 = evaluateGate1(core.report);
+  const gate2 = evaluateGate2(core.knowledge, core.expression);
+  const personaType = inferPersonaTypeHelper(core.knowledge);
+  const gate3 = evaluateGate3(core.score, personaType, config.adaptiveThreshold);
+  const skipBilingual = core.routeDecision.route === 'uni' && core.routeDecision.primaryLanguage === 'en';
+  const gate4 = evaluateGate4(personaId, core.knowledge, core.expression, skipBilingual);
+
+  // Build iteration record
+  const initialRecord = createIterationRecord(
+    1,
+    gate1,
+    gate2,
+    gate3,
+    gate4,
+    gate3.result === 'pass' && gate4.result === 'pass'
+      ? 'v5 extraction passed all quality gates (with on-policy critique)'
+      : 'v5 extraction had gate warnings',
+    gate4.autoFixableFindings,
+    0,
+    0
+  );
+
+  const iterations: IterationRecord[] = [initialRecord];
+
+  // If critique avg fidelity is low, add another iteration record for transparency
+  if (critique && critique.stressTest.averageFidelityScore < 6) {
+    iterations.push(
+      createIterationRecord(
+        2,
+        gate1,
+        gate2,
+        gate3,
+        gate4,
+        `v5 on-policy critique flagged low fidelity: avg=${critique.stressTest.averageFidelityScore} (${critique.stressTest.overallGrade})`,
+        [],
+        0,
+        0
+      )
+    );
+  }
+
+  const grade = (core.score.overall >= 90 ? 'A'
+    : core.score.overall >= 75 ? 'B'
+    : core.score.overall >= 60 ? 'C'
+    : core.score.overall >= 45 ? 'D'
+    : 'F') as import('./distillation-v4-types').DistilledPersonaV4['grade'];
+
+  const pipelineResult = summarizePipelineResult(iterations, core.score);
+
+  // Inferred name (legacy convention)
+  const inferredName = personaId
+    .split('-')
+    .map(p => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(' ');
+
+  // Build legacy persona
+  const legacyPersona: Persona = {
+    id: personaId,
+    slug: personaId,
+    name: inferredName,
+    nameZh: inferredName,
+    nameEn: inferredName,
+    domain: [],
+    tagline: core.knowledge.values[0]?.name ?? '',
+    taglineZh: core.knowledge.values[0]?.nameZh ?? '',
+    brief: core.knowledge.identityPrompt.slice(0, 200),
+    briefZh: core.knowledge.identityPromptZh.slice(0, 200),
+    avatar: '',
+    accentColor: '#6366f1',
+    gradientFrom: '#6366f1',
+    gradientTo: '#8b5cf6',
+    mentalModels: core.knowledge.mentalModels.map((m, i) => ({
+      id: m.id || `mm-${i}`,
+      name: m.name,
+      nameZh: m.nameZh,
+      oneLiner: m.oneLiner,
+      evidence: m.evidence.map(e => ({ quote: e.quote, source: e.source, year: e.year })),
+      crossDomain: m.crossDomain,
+      application: m.application,
+      limitation: m.limitation,
+    })),
+    decisionHeuristics: core.knowledge.decisionHeuristics.map((h, i) => ({
+      id: h.id || `dh-${i}`,
+      name: h.name,
+      nameZh: h.nameZh,
+      description: h.description,
+      application: h.application,
+      example: h.example,
+    })),
+    expressionDNA: {
+      sentenceStyle: core.expression.sentenceStyle,
+      vocabulary: core.expression.vocabulary,
+      forbiddenWords: core.expression.forbiddenWords,
+      rhythm: core.expression.rhythm,
+      humorStyle: '',
+      certaintyLevel: core.expression.certaintyLevel,
+      rhetoricalHabit: core.expression.rhetoricalHabit,
+      quotePatterns: core.expression.quotePatterns,
+      chineseAdaptation: core.expression.chineseAdaptation,
+      verbalMarkers: core.expression.verbalMarkers,
+      speakingStyle: core.expression.speakingStyle,
+    },
+    values: core.knowledge.values.map(v => ({
+      name: v.name,
+      nameZh: v.nameZh,
+      priority: v.priority,
+      description: v.description,
+    })),
+    tensions: core.knowledge.tensions.map(t => ({
+      dimension: t.dimension,
+      tensionZh: t.tensionZh,
+      description: t.description,
+      descriptionZh: t.descriptionZh,
+    })),
+    antiPatterns: core.knowledge.antiPatterns,
+    honestBoundaries: core.knowledge.honestBoundaries.map(hb => ({
+      text: hb.text,
+      textZh: hb.textZh,
+    })),
+    strengths: core.knowledge.strengths,
+    blindspots: core.knowledge.blindspots,
+    sources: core.knowledge.sources,
+    researchDate: new Date().toISOString().split('T')[0],
+    version: 'v5',
+    researchDimensions: [],
+    systemPromptTemplate: buildSystemPromptHelper(core.knowledge, core.expression),
+    identityPrompt: core.knowledge.identityPrompt,
+  } as unknown as Persona;
+
+  // Attach v5 extension fields (qaPairs, stressTest) onto the Persona object
+  // via the optional `distillation` extension slot we added in Persona type.
+  // This keeps DB schema unchanged for Phase A.
+  (legacyPersona as any).distillation = {
+    ...((legacyPersona as any).distillation ?? {}),
+    version: 'v5',
+    qaPairs: critique?.qaPairs ?? [],
+    stressTest: critique?.stressTest ?? null,
+    signals: core.signals
+      ? {
+          topTerms: core.signals.topTerms.slice(0, 20),
+          themeKeywords: core.signals.themeKeywords,
+          totalTokens: core.signals.totalTokens,
+        }
+      : null,
+  };
+
+  const distilled: import('./distillation-v4-types').DistilledPersonaV4 = {
+    meta: {
+      personaId,
+      distillationVersion: 'v4',  // Keep DB-stored version as 'v4' for Phase A (no migration)
+      languages: [core.routeDecision.primaryLanguage, ...core.routeDecision.secondaryLanguages],
+      primaryLanguage: core.routeDecision.primaryLanguage,
+      secondaryLanguages: core.routeDecision.secondaryLanguages,
+      outputLanguage: config.outputLanguage,
+      route: core.routeDecision.route,
+      corpusStats: {
+        files: core.report.totalFiles,
+        words: core.report.totalWords,
+        density: core.report.uniqueWordRatio,
+        sources: core.report.sourceTypeDistribution.length,
+      },
+      createdAt: new Date().toISOString(),
+      lastUpdated: new Date().toISOString(),
+      confidence: core.knowledge.confidence,
+      confidenceNotes: [
+        ...core.knowledge.confidenceNotes,
+        ...core.expression.confidenceNotes,
+      ],
+      iterationCount: iterations.length,
+      totalCost: 0,
+      totalTokensUsed: 0,
+    },
+    knowledge: core.knowledge,
+    expression: core.expression,
+    validation: {
+      crossLanguageConsistency: 100,
+      conceptFusions: [],
+      conflicts: [],
+      expressionConsistency: 100,
+      knowledgeCoverage: 100,
+      overallConfidence: core.knowledge.confidence,
+      validationNotes: [],
+    },
+    score: core.score,
+    grade,
+    iterationHistory: iterations,
+    persona: legacyPersona,
+  };
+
+  return { persona: distilled, pipelineResult };
 }

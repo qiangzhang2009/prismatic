@@ -5,7 +5,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 
 import { prisma } from '@/lib/prisma';
-import { neon } from '@neondatabase/serverless';
+import { neon } from '@/lib/db-pool';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
