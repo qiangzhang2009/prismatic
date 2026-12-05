@@ -8,10 +8,11 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getCapacityReport } from '@/lib/admin/capacity-monitor';
+import { isCronAuthorized } from '@/lib/cron-auth';
 
 export async function GET(req: NextRequest) {
-  const cronSecret = req.headers.get('x-cron-secret');
-  if (cronSecret !== process.env.CRON_SECRET) {
+  // Fail-closed auth: no secret configured ⇒ nobody is authorized.
+  if (!isCronAuthorized(req)) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
 

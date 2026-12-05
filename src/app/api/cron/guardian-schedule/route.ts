@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { neon } from '@/lib/db-pool';
 import { toLocalDateString } from '@/lib/db-timestamp';
+import { isCronAuthorized } from '@/lib/cron-auth';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -114,6 +115,11 @@ function generateWeekSchedule(weekStart: Date): Array<{
 }
 
 export async function POST(req: NextRequest) {
+  // Fail-closed auth: no secret configured ⇒ nobody is authorized.
+  if (!isCronAuthorized(req)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
   if (!DATABASE_URL) {
     return NextResponse.json({ error: 'Database not configured' }, { status: 500 });
   }
@@ -186,11 +192,13 @@ export async function POST(req: NextRequest) {
 
 // GET for manual testing
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const secret = searchParams.get('secret');
-  
-  // Simple auth check (in production, use proper auth)
-  if (secret !== 'debug') {
+  // The `?secret=` query form is accepted so it can be triggered from a
+  // browser address bar; the same fail-closed check applies.
+  const querySecret = new URL(req.url).searchParams.get('secret');
+  if (querySecret) {
+    req.headers.set('x-cron-secret', querySecret);
+  }
+  if (!isCronAuthorized(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

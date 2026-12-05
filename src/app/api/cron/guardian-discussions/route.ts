@@ -6,6 +6,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { runGuardianAutonomousDiscussion } from '@/lib/guardian-discussion-engine';
+import { isCronAuthorized } from '@/lib/cron-auth';
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout>;
@@ -20,10 +21,8 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 export async function POST(req: NextRequest) {
-  // Verify cron authorization via Vercel signature or secret
-  const cronSecret = req.headers.get('x-vercel-signature');
-  const validCronSecret = process.env.VERCEL_CRON_SECRET;
-  if (validCronSecret && cronSecret !== validCronSecret) {
+  // Fail-closed auth: no secret configured ⇒ nobody is authorized.
+  if (!isCronAuthorized(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -58,11 +57,13 @@ export async function POST(req: NextRequest) {
 
 // GET for manual testing (browser / curl)
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const secret = searchParams.get('secret');
-  const validCronSecret = process.env.VERCEL_CRON_SECRET;
-
-  if (validCronSecret && secret !== validCronSecret) {
+  // Same fail-closed auth as POST. The `?secret=` query form is also
+  // accepted so it can be triggered from a browser address bar.
+  const querySecret = new URL(req.url).searchParams.get('secret');
+  if (querySecret) {
+    req.headers.set('x-cron-secret', querySecret);
+  }
+  if (!isCronAuthorized(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

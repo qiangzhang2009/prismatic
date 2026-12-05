@@ -12,31 +12,15 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { resetDailyCredits, DAILY_CREDITS } from '@/lib/points-service';
+import { isCronAuthorized } from '@/lib/cron-auth';
 
 export const runtime = 'nodejs';
 
-// 允许的来源（Vercel Cron Jobs 会设置特定的 header）
-const ALLOWED_SOURCES = ['vercel', 'cron'];
-const CRON_SECRET = process.env.CRON_SECRET;
-
 export async function POST(req: NextRequest) {
-  // 验证请求来源
-  const authHeader = req.headers.get('authorization');
-  const cronHeader = req.headers.get('x-vercel-cron') || req.headers.get('x-cron-source');
-  const source = cronHeader || (authHeader ? 'external' : 'unknown');
-
-  // 如果配置了 CRON_SECRET，验证它
-  if (CRON_SECRET) {
-    if (authHeader !== `Bearer ${CRON_SECRET}`) {
-      console.warn(`[Daily Reset] Unauthorized request from ${source}`);
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
-  } else {
-    // 没有配置 secret，只允许已知的 cron 来源
-    if (!ALLOWED_SOURCES.includes(source)) {
-      console.warn(`[Daily Reset] Request from unknown source: ${source}`);
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  // Fail-closed auth: no secret configured ⇒ nobody is authorized.
+  if (!isCronAuthorized(req)) {
+    console.warn('[Daily Reset] Unauthorized request');
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   try {
@@ -66,20 +50,13 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// GET 请求返回状态信息
-export async function GET(req: NextRequest) {
-  const cronHeader = req.headers.get('x-vercel-cron') || req.headers.get('x-cron-source');
-  
-  // 验证来源
-  if (!ALLOWED_SOURCES.includes(cronHeader || '') && !CRON_SECRET) {
-    return NextResponse.json({
-      endpoint: 'Daily Points Reset',
-      method: 'POST',
-      description: '重置所有用户的每日积分',
-      dailyCredits: DAILY_CREDITS,
-      requiredHeaders: CRON_SECRET ? { 'Authorization': 'Bearer <CRON_SECRET>' } : { 'x-vercel-cron': '1' },
-    });
-  }
-
-  return NextResponse.json({ status: 'ok', timestamp: new Date().toISOString() });
+// GET 请求返回状态信息（不执行重置）
+export async function GET() {
+  return NextResponse.json({
+    endpoint: 'Daily Points Reset',
+    method: 'POST',
+    description: '重置所有用户的每日积分',
+    dailyCredits: DAILY_CREDITS,
+    requiredHeaders: { 'Authorization': 'Bearer <CRON_SECRET>' },
+  });
 }
