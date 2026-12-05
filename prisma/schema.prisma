@@ -363,6 +363,9 @@ model Message {
   tokensInput    Int?     @default(0)
   tokensOutput   Int?     @default(0)
   apiCost        Decimal? @default(0)
+  // 用量测量方式：api = 来自 LLM API 的真实 usage；estimated = 服务端按字符数估算；
+  // none = 无用量数据。与 source（数据来源渠道）语义正交。
+  usageSource    String?  @default("none")  // api | estimated | none
   metadata       Json?    @default("{}")  // {temperature, top_p, model_params...}
 
   // Data source tracking

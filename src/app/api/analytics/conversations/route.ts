@@ -13,6 +13,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { neon } from '@/lib/db-pool';
 import { authenticateAdminRequest } from '@/lib/user-management';
+import {
+  USAGE_SOURCE_API,
+  USAGE_SOURCE_ESTIMATED,
+  USAGE_SOURCE_LABELS,
+  normalizeUsageSource,
+} from '@/lib/usage-source';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,6 +48,7 @@ export async function GET(request: NextRequest) {
       personaStatsResult,
       conversationsResult,
       modeStatsResult,
+      usageSourceResult,
     ] = await Promise.all([
       sql`SELECT COUNT(*) as cnt FROM messages WHERE "createdAt" >= ${startDate} AND content != '[message-counted]'`,
       sql`SELECT COUNT(*) as cnt FROM conversations WHERE "updatedAt" >= ${startDate}`,
@@ -71,6 +78,19 @@ export async function GET(request: NextRequest) {
         WHERE c."updatedAt" >= ${startDate}
         GROUP BY c.mode
       `,
+      // 用量来源拆分 —— 让看板能区分「真实 API usage」与「服务端估算值」。
+      // 估算值按 chars/3 计算，系统性偏高，混在一起看会误判成本。
+      // 注意：tokensInput/tokensOutput 是 int，apiCost 是 numeric —— 必须显式
+      // 转成同一类型，否则 SUM(int + numeric) 会报 "function sum(numeric, integer) does not exist"。
+      sql`
+        SELECT COALESCE("usageSource", 'none') as src,
+               COUNT(*) as msg_count,
+               COALESCE(SUM(COALESCE("tokensInput", 0)::numeric + COALESCE("tokensOutput", 0)::numeric), 0) as tokens,
+               COALESCE(SUM("apiCost"), 0) as cost
+        FROM messages
+        WHERE "createdAt" >= ${startDate} AND content != '[message-counted]'
+        GROUP BY COALESCE("usageSource", 'none')
+      `,
     ]);
 
     const totalMessages = parseInt(totalMessagesResult[0]?.cnt ?? '0', 10);
@@ -78,6 +98,27 @@ export async function GET(request: NextRequest) {
     const totalInputTokens = Number(tokenCostResult[0]?.ti ?? 0);
     const totalOutputTokens = Number(tokenCostResult[0]?.to ?? 0);
     const totalApiCost = Number(tokenCostResult[0]?.cost ?? 0);
+
+    // ─── 用量来源拆分 ──────────────────────────────────────────────────────
+    // 看板需要区分「真实 API usage」与「服务端估算值」，避免把推算数字
+    // 当成真实账单来读。缺失/非法的 usageSource 归一化为 'none'。
+    const usageSourceBreakdown = (usageSourceResult as any[]).map((row: any) => {
+      const src = normalizeUsageSource(row.src);
+      return {
+        source: src,
+        label: USAGE_SOURCE_LABELS[src],
+        messageCount: parseInt(String(row.msg_count), 10),
+        tokens: Number(row.tokens ?? 0),
+        cost: Number(row.cost ?? 0),
+      };
+    });
+
+    // 便于前端直接取用的派生指标
+    const apiUsage = usageSourceBreakdown.find(b => b.source === USAGE_SOURCE_API);
+    const estimatedUsage = usageSourceBreakdown.find(b => b.source === USAGE_SOURCE_ESTIMATED);
+    const realTokens = apiUsage?.tokens ?? 0;
+    const estimatedTokens = estimatedUsage?.tokens ?? 0;
+    const measuredTokens = realTokens + estimatedTokens;
 
     // Get persona names from hardcoded list
     const { getPersonasByIds } = await import('@/lib/personas');
@@ -157,6 +198,13 @@ export async function GET(request: NextRequest) {
         totalApiCost,
         avgCostPerConversation: totalConversations > 0 ? totalApiCost / totalConversations : 0,
         avgTokensPerMessage: totalMessages > 0 ? (totalInputTokens + totalOutputTokens) / totalMessages : 0,
+        // 用量来源拆分 —— 后台据此区分真实账单与估算值
+        usageSourceBreakdown,
+        realTokens,
+        estimatedTokens,
+        measuredTokens,
+        // 估算值占已测量用量的比例（0-1）。无测量数据时为 0。
+        estimatedRatio: measuredTokens > 0 ? estimatedTokens / measuredTokens : 0,
       },
       personas: personaWithNames,
       dailyTrend,

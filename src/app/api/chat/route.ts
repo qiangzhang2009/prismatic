@@ -28,6 +28,7 @@ import { safeLLMCall, type SafeLLMResult } from '@/lib/llm-safe';
 import { checkUserPoints, deductPoints } from '@/lib/points-service';
 import { resolveBillingMode } from '@/lib/billing/engine';
 import { estimateTokenCost } from '@/lib/token-cost';
+import { USAGE_SOURCE_API, USAGE_SOURCE_NONE } from '@/lib/usage-source';
 
 export const runtime = 'nodejs';
 
@@ -172,7 +173,7 @@ export async function persistConversation(
         id: string; role: string; content: string;
         personaId: string | null; modelUsed: string | null;
         tokensInput: number | null; tokensOutput: number | null;
-        apiCost: number | null; metadata: string | null; ts: Date;
+        apiCost: number | null; usageSource: string; metadata: string | null; ts: Date;
       }[] = [];
 
       for (let i = 0; i < messages.length; i++) {
@@ -212,6 +213,13 @@ export async function persistConversation(
           metadataValue = JSON.stringify({ skipDailyCount: true });
         }
 
+        // usageSource: 区分真实 API usage 与估算值。
+        // 消息带 _usage（来自 LLM API 返回）→ 'api'；
+        // 只有调用方自带的 tokensInput/Output → 视为 'api'（服务端已从真实 usage 换算）；
+        // 完全没有用量信息 → 'none'。
+        const hasRealUsage = !!(msg._usage || msg.tokensInput != null || msg.tokensOutput != null);
+        const usageSource = hasRealUsage ? USAGE_SOURCE_API : USAGE_SOURCE_NONE;
+
         validMessages.push({
           id: msgId,
           role,
@@ -221,6 +229,7 @@ export async function persistConversation(
           tokensInput: msg._usage?.promptTokens ?? msg.tokensInput ?? null,
           tokensOutput: msg._usage?.completionTokens ?? msg.tokensOutput ?? null,
           apiCost: msg.apiCost ? parseFloat(String(msg.apiCost)) : null,
+          usageSource,
           metadata: metadataValue,
           ts,
         });
@@ -239,20 +248,20 @@ export async function persistConversation(
         let paramIdx = 1;
 
         for (const msg of validMessages) {
-          // 12 columns: id, conversationId, userId, role, content, personaId, modelUsed,
-          //             tokensInput, tokensOutput, apiCost, metadata, createdAt
-          rows.push(`($${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++})`);
+          // 13 columns: id, conversationId, userId, role, content, personaId, modelUsed,
+          //             tokensInput, tokensOutput, apiCost, usageSource, metadata, createdAt
+          rows.push(`($${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++}, $${paramIdx++})`);
           params.push(
             msg.id, actualConvId, userId, msg.role, msg.content,
             msg.personaId, msg.modelUsed, msg.tokensInput, msg.tokensOutput,
-            msg.apiCost, msg.metadata, msg.ts
+            msg.apiCost, msg.usageSource, msg.metadata, msg.ts
           );
         }
 
         const batchInsert = `
           INSERT INTO messages (id, "conversationId", "userId", role, content,
                                "personaId", "modelUsed", "tokensInput", "tokensOutput",
-                               "apiCost", metadata, "createdAt")
+                               "apiCost", "usageSource", metadata, "createdAt")
           VALUES ${rows.join(', ')}
           ON CONFLICT (id) DO NOTHING
         `;

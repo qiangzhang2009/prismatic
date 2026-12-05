@@ -30,6 +30,12 @@ import { prisma } from '@/lib/prisma';
 import { nanoid } from 'nanoid';
 import crypto from 'crypto';
 import { estimateTokenCost, estimateTokensFromText } from '@/lib/token-cost';
+import {
+  USAGE_SOURCE_API,
+  USAGE_SOURCE_ESTIMATED,
+  USAGE_SOURCE_NONE,
+  type UsageSource,
+} from '@/lib/usage-source';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -746,6 +752,23 @@ function computeSyncTokenUsage(messages: SyncMessage[]): {
   };
 }
 
+/**
+ * 判断单条同步消息的 token 用量来源。
+ *
+ * 客户端回传了 usage（tokensInput/tokensOutput）→ 'api'（真实用量）
+ * 没有 usage 但有内容 → 'estimated'（服务端按字符数估算）
+ * 两者皆无 → 'none'
+ */
+function syncMessageUsageSource(msg: SyncMessage): UsageSource {
+  if (msg.tokensInput != null || msg.tokensOutput != null) {
+    return USAGE_SOURCE_API;
+  }
+  if (msg.content && msg.content.length > 0) {
+    return USAGE_SOURCE_ESTIMATED;
+  }
+  return USAGE_SOURCE_NONE;
+}
+
 async function createServerConversation(
   conversationKey: string,
   personaIds: string[],
@@ -817,6 +840,7 @@ async function createServerConversation(
       tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
       tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
       apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+      usageSource: syncMessageUsageSource(msg),
       createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
     };
   });
@@ -857,6 +881,7 @@ async function updateServerConversation(
       tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
       tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
       apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+      usageSource: syncMessageUsageSource(msg),
       createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
     };
   });
@@ -1080,6 +1105,7 @@ export async function resolveConflict(
           tokensInput: m.tokensInput ?? (isUser ? estimated : 0),
           tokensOutput: m.tokensOutput ?? (isUser ? 0 : estimated),
           apiCost: m.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+          usageSource: syncMessageUsageSource(m),
           createdAt: m.timestamp ? new Date(m.timestamp) : new Date(),
         };
       });
@@ -1169,6 +1195,7 @@ export async function migrateVisitorConversations(
               tokensInput: msg.tokensInput ?? (isUser ? estimated : 0),
               tokensOutput: msg.tokensOutput ?? (isUser ? 0 : estimated),
               apiCost: msg.apiCost ?? (hasUsage ? null : estimateTokenCost('deepseek-v4-flash', 0, estimated).cost),
+      usageSource: syncMessageUsageSource(msg),
               createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
             };
           });

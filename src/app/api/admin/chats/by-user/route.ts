@@ -91,6 +91,7 @@ export async function GET(req: NextRequest) {
             'id', m.id, 'role', m.role, 'content', m.content,
             'personaId', m."personaId", 'tokensInput', m."tokensInput",
             'tokensOutput', m."tokensOutput", 'apiCost', m."apiCost",
+            'usageSource', m."usageSource",
             'modelUsed', m."modelUsed", 'createdAt', m."createdAt",
             'metadata', m.metadata
           ) ORDER BY m."createdAt" DESC) as data

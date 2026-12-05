@@ -106,6 +106,7 @@ export async function GET(req: NextRequest) {
             'id', deduped.id, 'role', deduped.role, 'content', deduped.content,
             'personaId', deduped."personaId", 'tokensInput', deduped."tokensInput",
             'tokensOutput', deduped."tokensOutput", 'apiCost', deduped."apiCost",
+            'usageSource', deduped."usageSource",
             'modelUsed', deduped."modelUsed", 'createdAt', deduped."createdAt",
             'metadata', deduped.metadata
           ) ORDER BY deduped."createdAt" DESC, deduped.id DESC) as data
@@ -113,7 +114,8 @@ export async function GET(req: NextRequest) {
           -- Deduplicate: keep first occurrence by (content, role, createdAt), ordered by id
           SELECT DISTINCT ON (msg.content, msg.role, msg."createdAt")
             msg.id, msg.role, msg.content, msg."personaId", msg."tokensInput",
-            msg."tokensOutput", msg."apiCost", msg."modelUsed", msg."createdAt", msg.metadata
+            msg."tokensOutput", msg."apiCost", msg."usageSource",
+            msg."modelUsed", msg."createdAt", msg.metadata
           FROM messages msg
           WHERE msg."conversationId" = c.id AND msg.content != '[message-counted]'
           ORDER BY msg.content, msg.role, msg."createdAt", msg.id

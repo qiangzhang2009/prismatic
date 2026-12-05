@@ -2200,8 +2200,14 @@ function ConversationCard({ conv }: { conv: any }) {
                               <span className="text-[10px] text-gray-500">→ {msg.personaName}</span>
                             )}
                             {(msg.tokensInput !== undefined || msg.tokensOutput !== undefined) && (
-                              <span className="text-[10px] text-gray-600 ml-auto">
+                              <span className="text-[10px] text-gray-600 ml-auto flex items-center gap-1">
                                 {msg.tokensInput ?? 0}+{msg.tokensOutput ?? 0} tok
+                                {msg.usageSource === 'estimated' && (
+                                  <span
+                                    className="text-amber-500/80"
+                                    title="服务端按字符数推算，非真实 API usage"
+                                  >≈</span>
+                                )}
                               </span>
                             )}
                           </div>
@@ -2370,6 +2376,23 @@ function AssetCostAnalysis({ days }: { days: number }) {
   const dailyTrend = (data?.dailyTrend || []) as Array<{ date: string; messages?: number }>;
   const modeStats = (data?.modeStats || []) as Array<{ mode?: string; _count?: { id?: number } }>;
 
+  // 用量来源拆分 —— 区分真实 API usage 与服务端估算值
+  const usageBreakdown = (overview?.usageSourceBreakdown || []) as Array<{
+    source: string;
+    label: string;
+    messageCount: number;
+    tokens: number;
+    cost: number;
+  }>;
+  const realTokens = Number(overview?.realTokens || 0);
+  const estimatedTokens = Number(overview?.estimatedTokens || 0);
+  const estimatedRatio = Number(overview?.estimatedRatio || 0);
+  const hasEstimated = estimatedTokens > 0;
+
+  // 已测量的 token 总量（真实 + 估算），用于堆叠条的比例计算
+  const measuredTotal = (list: typeof usageBreakdown) =>
+    list.reduce((s, b) => s + b.tokens, 0);
+
   const dailyTrendData = useMemo(() =>
     dailyTrend.map(d => ({ ...d, date: fmtDateShort(d.date) })),
     [dailyTrend]
@@ -2391,7 +2414,16 @@ function AssetCostAnalysis({ days }: { days: number }) {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {[
               { label: '总消息', value: (overview?.totalMessages || 0).toLocaleString(), color: 'text-white', icon: MessageSquare },
-              { label: 'Token 消耗', value: `${Number((overview?.totalTokens || 0) / 1000).toFixed(1)}K`, color: 'text-cyan-400', icon: Zap },
+              {
+                label: 'Token 消耗',
+                value: `${Number((overview?.totalTokens || 0) / 1000).toFixed(1)}K`,
+                color: 'text-cyan-400',
+                icon: Zap,
+                // 估算值单独标注，避免把推算数字当成真实账单读
+                footnote: hasEstimated
+                  ? `真实 ${(realTokens / 1000).toFixed(1)}K · 估算 ${(estimatedTokens / 1000).toFixed(1)}K`
+                  : undefined,
+              },
               { label: 'API 成本', value: `¥${Number(overview?.totalApiCost || 0).toFixed(4)}`, color: 'text-amber-400', icon: DollarSign },
               { label: '平均/对话', value: `¥${Number(overview?.avgCostPerConversation || 0).toFixed(4)}`, color: 'text-purple-400', icon: BarChart2 },
             ].map(card => (
@@ -2401,8 +2433,77 @@ function AssetCostAnalysis({ days }: { days: number }) {
                   <card.icon className={`w-4 h-4 ${card.color}`} />
                 </div>
                 <div className={`text-xl font-bold ${card.color}`}>{card.value}</div>
+                {card.footnote && (
+                  <div className="text-[10px] text-amber-400/80 mt-1">{card.footnote}</div>
+                )}
               </div>
             ))}
+          </div>
+
+          {/* ── 用量来源拆分：区分真实 API usage 与估算值 ────────────────── */}
+          <div className="bg-gray-800/30 rounded-xl p-4 border border-gray-700/30">
+            <div className="flex items-center justify-between mb-3">
+              <h5 className="text-xs font-medium text-gray-400">用量来源构成</h5>
+              {hasEstimated && (
+                <span className="text-[10px] text-amber-400/90 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-0.5">
+                  含估算值 {(estimatedRatio * 100).toFixed(1)}% · 非真实账单
+                </span>
+              )}
+            </div>
+
+            {usageBreakdown.length === 0 ? (
+              <p className="text-xs text-gray-600">近 {days} 天无消息用量记录</p>
+            ) : (
+              <>
+                {/* 堆叠条：直观展示真实 vs 估算占比 */}
+                <div className="flex h-2 rounded-full overflow-hidden bg-gray-800 mb-3">
+                  {usageBreakdown
+                    .filter(b => b.tokens > 0)
+                    .map(b => (
+                      <div
+                        key={b.source}
+                        className={b.source === 'api' ? 'bg-cyan-500' : 'bg-amber-500/70'}
+                        style={{ width: `${(b.tokens / Math.max(measuredTotal(usageBreakdown), 1)) * 100}%` }}
+                        title={`${b.label}: ${b.tokens.toLocaleString()} tokens`}
+                      />
+                    ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {usageBreakdown.map(b => (
+                    <div key={b.source} className="flex items-start gap-2">
+                      <span
+                        className={`w-2 h-2 rounded-full mt-1.5 flex-shrink-0 ${
+                          b.source === 'api' ? 'bg-cyan-500' :
+                          b.source === 'estimated' ? 'bg-amber-500/70' : 'bg-gray-600'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs text-gray-400">
+                          {b.label}
+                          {b.source === 'estimated' && (
+                            <span className="ml-1 text-[10px] text-amber-500/80">(按字符数推算)</span>
+                          )}
+                        </div>
+                        <div className="text-sm font-semibold text-gray-200">
+                          {b.tokens.toLocaleString()} tokens
+                        </div>
+                        <div className="text-[11px] text-gray-500">
+                          {b.messageCount.toLocaleString()} 条消息 · ¥{Number(b.cost || 0).toFixed(4)}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <p className="text-[11px] text-gray-600 mt-3 leading-relaxed">
+                  数据来自 <code className="text-gray-500">messages.usageSource</code> 字段。
+                  「真实用量」为 LLM API 返回的 usage；「估算值」由服务端按字符数推算
+                  （客户端同步路径拿不到真实 usage），系统性偏高，不可当作实际账单；
+                  「无用量数据」表示该消息没有关联任何 token 消耗（如用户输入）。
+                </p>
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
