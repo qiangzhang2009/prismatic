@@ -1849,6 +1849,16 @@ function AssetsSection() {
     setPage(1);
   };
 
+  // ─── 分析面板使用的时间窗口，跟随顶部的日期筛选 ───────────────────────
+  // dateFrom 为空 = 全部历史（用一个大窗口覆盖所有数据）；
+  // 否则按 dateFrom 距今天数计算。
+  const analysisDays = useMemo(() => {
+    if (!dateFrom) return 3650;
+    const from = new Date(dateFrom);
+    if (Number.isNaN(from.getTime())) return 30;
+    return Math.max(1, Math.ceil((Date.now() - from.getTime()) / 86400000));
+  }, [dateFrom]);
+
   const params = useMemo(() => new URLSearchParams({
     page: String(page), pageSize: '100',
     ...(search && { search }),
@@ -1960,10 +1970,10 @@ function AssetsSection() {
       <div className="bg-gray-900/80 border border-gray-800 rounded-2xl p-6">
         <AnimatePresence mode="wait">
           {dim === 'overview' && <AssetOverview key="overview" convData={convData} totalsData={totalsData} />}
-          {dim === 'cost' && <AssetCostAnalysis key="cost" days={30} />}
-          {dim === 'topics' && <AssetTopics key="topics" days={30} />}
-          {dim === 'personas' && <AssetPersonas key="personas" days={0} />}
-          {dim === 'behavior' && <AssetBehavior key="behavior" days={30} />}
+          {dim === 'cost' && <AssetCostAnalysis key="cost" days={analysisDays} />}
+          {dim === 'topics' && <AssetTopics key="topics" days={analysisDays} />}
+          {dim === 'personas' && <AssetPersonas key="personas" days={analysisDays} />}
+          {dim === 'behavior' && <AssetBehavior key="behavior" days={analysisDays} />}
           {dim === 'userchats' && <AssetUserChats key="userchats" userChatsData={userChatsData} isLoading={userChatsLoading} onRefresh={refetchUserChats} />}
         </AnimatePresence>
       </div>
