@@ -111,13 +111,21 @@ check_header "x-frame-options"           "X-Frame-Options"
 check_header "referrer-policy"           "Referrer-Policy"
 
 # ── 6. 限流是否生效 ─────────────────────────────────────────────────────────
+#
+# ⚠️ 重要：这里**故意发送一个无效 payload**（缺少必填的 content 字段）。
+#
+# 原因：限流检查发生在参数校验之前，所以无效请求同样会被计入配额并触发 429。
+# 而如果发送合法内容，每次巡检都会在生产库里留下真实评论 —— 巡检工具本身
+# 就成了数据污染源（曾一次留下 10 条 "rate-limit-probe"）。
+#
+# 用无效 payload 既能验证限流是否生效，又不写入任何数据。
 echo ""
 echo "【6】限流（评论 POST，期望第 11 次起 429）"
 CODES=""
 for i in $(seq 1 12); do
   c=$(curl -s --max-time 20 -X POST "$BASE/api/comments" \
     -H "Content-Type: application/json" \
-    -d '{"content":"rate-limit-probe"}' -o /dev/null -w "%{http_code}" 2>/dev/null)
+    -d '{}' -o /dev/null -w "%{http_code}" 2>/dev/null)
   CODES="$CODES $c"
 done
 if echo "$CODES" | grep -q "429"; then
