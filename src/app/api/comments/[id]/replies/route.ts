@@ -5,6 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { getAvatarUrl } from '@/lib/geo';
 import { prisma } from '@/lib/prisma';
+import { formatDbTimestamp } from '@/lib/db-timestamp';
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -40,10 +41,10 @@ export async function GET(req: NextRequest) {
           avatar_url: avatarUrl,
           gender: r.gender || null,
           location,
-          created_at: r.createdAt.toISOString(),
-          updated_at: r.updatedAt.toISOString(),
-          createdAt: r.createdAt.toISOString(),
-          updatedAt: r.updatedAt.toISOString(),
+          created_at: formatDbTimestamp(r.createdAt),
+          updated_at: formatDbTimestamp(r.updatedAt),
+          createdAt: formatDbTimestamp(r.createdAt),
+          updatedAt: formatDbTimestamp(r.updatedAt),
           mentionedGuardianReply: r.mentionedGuardianReply ?? null,
           mentionedGuardianId: r.mentionedGuardianId ?? null,
           ipHash: r.ipHash ?? null,

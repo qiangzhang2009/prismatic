@@ -8,6 +8,7 @@ import { PERSONAS } from '@/lib/personas';
 import { cookies } from 'next/headers';
 import { summarizeReactions } from '@/lib/comment-reactions';
 import { prisma } from '@/lib/prisma';
+import { formatDbTimestamp } from '@/lib/db-timestamp';
 
 /**
  * GET /api/comments/[id] — Fetch a single comment (used for guardian reply polling)
@@ -44,8 +45,8 @@ export async function GET(
         display_name: comment.nickname,
         gender: comment.gender || null,
         location: null,
-        created_at: comment.createdAt?.toISOString() || new Date().toISOString(),
-        updated_at: comment.updatedAt?.toISOString() || new Date().toISOString(),
+        created_at: formatDbTimestamp(comment.createdAt),
+        updated_at: formatDbTimestamp(comment.updatedAt),
         is_pinned: false,
         is_edited: comment.updatedAt.getTime() > comment.createdAt.getTime(),
         likes: 0,
@@ -58,9 +59,7 @@ export async function GET(
         personaSlug: comment.personaSlug,
         mentionedGuardianId: comment.mentionedGuardianId ?? null,
         mentionedGuardianReply: comment.mentionedGuardianReply ?? null,
-        mentionedGuardianRepliedAt: comment.mentionedGuardianRepliedAt
-          ? comment.mentionedGuardianRepliedAt.toISOString()
-          : null,
+        mentionedGuardianRepliedAt: formatDbTimestamp(comment.mentionedGuardianRepliedAt, null),
         mentionedGuardianName: comment.mentionedGuardianId
           ? PERSONAS[comment.mentionedGuardianId]?.nameZh ?? null
           : null,

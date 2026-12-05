@@ -13,6 +13,7 @@ import { extractGuardianMention } from '@/lib/guardian-mention';
 import { PERSONAS } from '@/lib/personas';
 import { RateLimiter, getClientIP } from '@/lib/rate-limit';
 import { summarizeReactions } from '@/lib/comment-reactions';
+import { formatDbTimestamp } from '@/lib/db-timestamp';
 
 // Node.js runtime: enables 60s timeout (vs Edge's ~10s limit).
 // This is critical for guardian LLM replies which can take 5-15s.
@@ -202,6 +203,9 @@ export async function GET(req: NextRequest) {
         display_name: c.nickname,
         gender: c.gender || null,
         location,
+        // Raw SQL path: the driver already applies the Postgres session
+        // timezone, so these values are correct UTC instants. Do NOT re-anchor
+        // them — that would shift them by the UTC offset a second time.
         created_at: c.createdAt ? new Date(c.createdAt).toISOString() : new Date().toISOString(),
         updated_at: c.updatedAt ? new Date(c.updatedAt).toISOString() : new Date().toISOString(),
         is_pinned: false,
@@ -383,7 +387,7 @@ export async function POST(req: NextRequest) {
               display_name: nickname,
               gender: gender || null,
               location,
-              created_at: newComment.createdAt.toISOString(),
+              created_at: formatDbTimestamp(newComment.createdAt),
               updated_at: new Date().toISOString(),
               is_pinned: false,
               is_edited: false,
@@ -416,7 +420,7 @@ export async function POST(req: NextRequest) {
               display_name: nickname,
               gender: gender || null,
               location,
-              created_at: newComment.createdAt.toISOString(),
+              created_at: formatDbTimestamp(newComment.createdAt),
               updated_at: new Date().toISOString(),
               is_pinned: false,
               is_edited: false,
@@ -457,7 +461,7 @@ export async function POST(req: NextRequest) {
             display_name: nickname,
             gender: gender || null,
             location,
-            created_at: newComment.createdAt.toISOString(),
+            created_at: formatDbTimestamp(newComment.createdAt),
             updated_at: new Date().toISOString(),
             is_pinned: false,
             is_edited: false,
@@ -490,7 +494,7 @@ export async function POST(req: NextRequest) {
             display_name: nickname,
             gender: gender || null,
             location,
-            created_at: newComment.createdAt.toISOString(),
+            created_at: formatDbTimestamp(newComment.createdAt),
             updated_at: new Date().toISOString(),
             is_pinned: false,
             is_edited: false,
@@ -525,8 +529,8 @@ export async function POST(req: NextRequest) {
         display_name: nickname,
         gender: gender || null,
         location,
-        created_at: newComment.createdAt.toISOString(),
-        updated_at: newComment.updatedAt.toISOString(),
+        created_at: formatDbTimestamp(newComment.createdAt),
+        updated_at: formatDbTimestamp(newComment.updatedAt),
         is_pinned: false,
         is_edited: false,
         likes: 0,
