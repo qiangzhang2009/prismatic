@@ -178,20 +178,31 @@ vercel domains add prismatic.zxqconsulting.com
 
 **2.2 在 Cloudflare 修改 DNS 记录**
 
-⚠️ **实测修正**：Vercel 对 `zxqconsulting.com`（第三方 NS，非 Vercel 托管）给出的要求是 **A 记录**，不是 CNAME：
+✅ **已完成（2026-12-05）**。最终采用 **CNAME + 灰云**（`proxied=false`）：
 
 ```
-类型: A
+类型: CNAME
 名称: prismatic
-目标: 76.76.21.21        ← Vercel 分配的 IP（注意不是 cname.vercel-dns.com）
-代理: 已代理（橙云，保留 Cloudflare CDN/WAF/DDoS 防护）
+目标: cname.vercel-dns.com
+代理: DNS only（灰云）      ← 关键！
 TTL: 自动（1）
 ```
 
-> 💡 **保留橙云**：仍走 Cloudflare 代理，保留 CDN 缓存、WAF、DDoS 防护、Analytics。只是**源站**从本机隧道变成 Vercel。
+> ⚠️ **实测教训：不要用「橙云 + A 记录」**
 >
-> 当前状态（实测）：`prismatic` 已是橙云 A 记录，但指向 Cloudflare 边缘 IP（172.67.203.7 / 104.21.93.25），
-> 由 Tunnel 接管源站。切换只需把 content 改成 `76.76.21.21`。
+> Vercel 的域名管理页会建议 `A → 76.76.21.21`，但配合**橙云**会导致 **526 错误**：
+> Cloudflare 以 **Full (strict)** 模式校验源站证书，而 Vercel 边缘上那个域名的
+> Let's Encrypt 证书**已过期 22 天**（域名 NS 指向 Cloudflare，Vercel 的 HTTP-01
+> 验证走不通 → 自动续期失败）。
+>
+> 改成**灰云**后 DNS 直连 Vercel，浏览器直接看到 Vercel 签发的证书，问题消失。
+>
+> 📌 这与账号下其余 14 个 `zxqconsulting.com` 子域的配置完全一致（例：
+> `biwako` → `8fce71e6a880c71f.vercel-dns-017.com`，灰云），是**已验证可用的范式**。
+>
+> 💡 代价：灰云不走 Cloudflare 代理，失去 CDN 缓存 / WAF / DDoS 防护。
+> Vercel 自带 Edge Network + 基础防护，且源站本就直连 Vercel，够用。
+> 如需保留橙云，必须先把 Cloudflare 的 SSL 模式降为 **Flexible**（不推荐，有安全妥协）。
 
 **一键执行脚本**（已写好，安全默认 dry-run）：
 
@@ -202,7 +213,35 @@ export CLOUDFLARE_ZONE_ID="0222dc9d5717d6c5aee2e612cc52e4b4"
 ./scripts/switch-cf-origin-to-vercel.sh --commit     # 实际执行
 ```
 
-脚本只改动 `prismatic` 这一条记录，其余 15 个隧道站点不受影响。
+脚本只改动 `prismatic` 这一条记录，其余 18 个隧道站点不受影响。
+
+> 🐛 **已知脚本缺陷（已手工绕过）**：脚本用 `DELETE ...?name=...&type=A&type=CNAME` 删除旧记录，
+> 但 Cloudflare 对多 `type` 参数只取最后一个，导致 CNAME 残留、后续写入报
+> `81054 A CNAME record with that host already exists`。
+> **正确做法**：先 `GET` 拿到记录 `id`，再按 `id` 精确 `DELETE`。
+> 脚本待修（见下方「待改进」）。
+
+**2.2b 证书签发（关键步骤，勿跳过）**
+
+DNS 改完后，Vercel 边缘上的旧证书仍是过期的，必须重新签发：
+
+```bash
+vercel certs issue prismatic.zxqconsulting.com
+```
+
+验证：
+
+```bash
+echo | openssl s_client -connect 76.76.21.21:443 -servername prismatic.zxqconsulting.com \
+  2>/dev/null | openssl x509 -noout -dates
+# 期望 notAfter 是 2027 年（90 天后），而不是过期的 Nov 13
+```
+
+> ⚠️ `vercel certs issue` 偶尔返回 `Response Error`（瞬时），重试即可。
+> 签发后需等待 ~1 分钟才会部署到所有边缘 IP，可用上面的命令轮询确认。
+>
+> 📌 **canary 先行的价值**：本次先用 `prismatic-canary.zxqconsulting.com` 走通完整链路，
+> 才发现「橙云 + 过期证书 = 526」这个坑，避免了直接在主域名上试错。
 
 **2.3 迁移期并行（推荐，避免切换瞬间中断）**
 
@@ -340,6 +379,15 @@ plist 中改为：
 
 ## 七、当前已完成的改动
 
+### ✅ 阶段 2：源站切换（2026-12-05 已完成并验收）
+
+| 项 | 值 |
+|---|---|
+| DNS | `CNAME prismatic.zxqconsulting.com → cname.vercel-dns.com`（灰云） |
+| 证书 | Let's Encrypt，`notAfter=2027-03-05`（90 天，Vercel 自动续期） |
+| 边缘 IP | 5 个全部验证通过（66.33.60.129/.194、76.76.21.21/.22/.93） |
+| 浏览器验收 | 页面正常、评论区 375 条、筛选切换正常、**零错误** |
+
 ### 代码修复（已合入 main）
 
 - ✅ 评论区默认显示全部（`66a867f`）
@@ -349,37 +397,38 @@ plist 中改为：
 - ✅ Prisma naive 时间戳时区修正（`5dfbea2`）
 - ✅ **auth `init()` 并发去重**（`819b14c`）：React 重渲染导致首屏 8 次调用 → 实测 **1 次**，
   `/api/auth/me` 网络请求保持 1 次。新增 `auth-store.test.ts`（3 条）覆盖并发去重/锁释放/失败重试
+- ✅ **DNS 切换脚本修正**（`733abb3`）：改用 CNAME + 灰云；按记录 id 精确删除（修 81054 报错）
 
 ### 基础设施配置（2026-12-05）
 
-- ✅ **Vercel 自定义域名确认**：`prismatic.zxqconsulting.com` → 项目 `prismatic-app`（早已绑定，实测确认）
+- ✅ **Vercel 自定义域名确认**：`prismatic.zxqconsulting.com` → 项目 `prismatic-app`
 - ✅ **`NEXTAUTH_URL`** 两边统一为 `https://prismatic.zxqconsulting.com`（Vercel + 本地 launchd 一致）
 - ✅ **`NEXT_PUBLIC_APP_URL`** 补齐到 Vercel（原先仅本地有）
-- ✅ **生产重新部署**：`vercel redeploy --target production` → `prismatic-q326dk226`，已别名到 `prismatic-app.vercel.app`
-- ✅ **验收**：Vercel / 自定义域名 API 均 200；未授权 cron 请求仍返回 401；微信 provider 端点正常
-- ✅ **切换脚本**：`scripts/switch-cf-origin-to-vercel.sh`（dry-run 默认，可一键回滚）
-- ✅ **架构文档**：本文档，DNS 记录类型已按实测修正为 A → `76.76.21.21`
+- ✅ **证书重新签发**：`vercel certs issue` → 新证书 2027-03-05 到期
+- ✅ **隧道配置保留 prismatic 条目**（加注释说明是回滚保险，勿删——删除需重启 cloudflared 影响其余 18 站点）
+- ✅ **cloudflared ingress validate** → OK
 
 ### 浏览器端到端验收（IronBee DevTools）
 
 | 检查项 | 结果 |
 |---|---|
 | 评论区默认标签 | 「全部」`aria-pressed="true"` ✓ |
-| 最新发言时间 | 14小时前（修复前为「9周前」）✓ |
-| 控制台错误 | 无（仅未登录态的正常 auth init 日志）✓ |
+| 最新发言时间 | 1小时前（修复前为「9周前」）✓ |
+| 留言总数 | 375（用户留言 78 / 守望者讨论 297）✓ |
+| 控制台错误 | **零** ✓ |
 | `init()` 执行次数 | 1 次（修复前 8 次）✓ |
 | `/api/auth/me` 请求数 | 1 次 ✓ |
 
 ## 八、待执行
 
 - ⬜ 阶段 1：数据归一到 Neon（`scripts/merge-local-to-neon.ts` 已验证待跑）
-- ⬜ **阶段 2.2：Cloudflare DNS 切换** ← 阻塞点，需要用户提供 Token
-- ⬜ 阶段 2.4：删除隧道 prismatic 条目（需 ③ 完成后观察 48h）
 - ⬜ 阶段 4：本地降级为后台工人 + 凭证入 Keychain
+- ⬜ 阶段 2.4：删除隧道 prismatic 条目 —— **建议不做**。该条目现在是闲置的
+  （DNS 已不指向隧道），保留即回滚保险；删除需重启 cloudflared，会短暂影响其余 18 个站点。
 
-### 🔑 需要用户提供的凭据
+### 🔑 凭据清单
 
-**Cloudflare API Token**（唯一阻塞项）
+**Cloudflare API Token**（✅ 已获得并使用完毕）
 
 | 项 | 值 |
 |---|---|
@@ -387,14 +436,32 @@ plist 中改为：
 | Zone | `zxqconsulting.com` |
 | Zone ID | `0222dc9d5717d6c5aee2e612cc52e4b4` |
 
-获取 Token：https://dash.cloudflare.com/profile/api-tokens
+> ✅ 已于 2026-12-05 用于完成 DNS 切换。该 Token 权限有限（无法读 SSL 设置），
+> 但对本次操作足够。**建议用完后在 Cloudflare 后台轮换（revoke）**。
 
-拿到后执行：
+### 🛟 回滚方案（30 秒内生效）
+
+若切换后出现任何问题：
 
 ```bash
+# 把 DNS 改回 Tunnel（灰云 CNAME，Cloudflare 会自动放行隧道流量）
 export CLOUDFLARE_API_TOKEN="<token>"
-./scripts/switch-cf-origin-to-vercel.sh --commit
+curl -X POST "https://api.cloudflare.com/client/v4/zones/0222dc9d5717d6c5aee2e612cc52e4b4/dns_records" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"CNAME","name":"prismatic.zxqconsulting.com",
+       "content":"5574b897-ceef-4965-8335-d959b0aaf04c.cfargotunnel.com",
+       "proxied":true,"ttl":1}'
 ```
 
-> ⚠️ 本机 wrangler 的 OAuth token **无 DNS 写权限**（实测报 `Authentication error`），
-> 因此必须用单独的 API Token。
+隧道里的 `~/.cloudflared/config.yml` 保留了 prismatic → `localhost:3030` 条目，
+所以流量会立刻回到本机。**前提：本机在线**（这正是本次要消除的依赖）。
+
+### 📌 后续维护提醒
+
+1. **证书自动续期**：Vercel 会每 90 天自动续签（下次约 2027-03-05）。若届时失败，
+   手动执行 `vercel certs issue prismatic.zxqconsulting.com`。
+2. **失去 Cloudflare 代理**：灰云意味着没有 CDN 缓存 / WAF / DDoS 防护。
+   若后续需要，得先把 Cloudflare SSL 模式降为 Flexible 才能避免 526 —— 但这会降低安全性，
+   更推荐的做法是给 Vercel 配 WAF / 限流，或另找 CDN 前置。
+3. **本地 3030 服务**：现已是纯后台角色（不再对外）。阶段 4 会把本地 `DATABASE_URL`
+   指向 Neon，让批量任务直接读写线上库。
